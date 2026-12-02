@@ -29,6 +29,7 @@ import {
   pipelineDeliveryFromSnapshot,
   stepPipeline,
 } from "./pipeline-chart.ts";
+import { tryDeliverLiveWake } from "./live.ts";
 
 export interface WakeDeliveryRequest {
   jobId: string;
@@ -69,18 +70,41 @@ function scheduleDir(): string {
   );
 }
 
-function buildWakePrompt(req: WakeDeliveryRequest): string {
+export function buildWakePrompt(req: WakeDeliveryRequest, opts?: { live?: boolean }): string {
   const details = [
     `[Managed job ${req.jobId} (${req.group}) finished: ${req.outcome}]`,
     req.exitCode !== null ? `exitCode=${req.exitCode}` : null,
     req.signal ? `signal=${req.signal}` : null,
     req.error ? `error=${req.error}` : null,
+    opts?.live && req.wake.model ? `note=requested model ${req.wake.model} (delivered live to active session)` : null,
     `log=${req.log}`,
   ].filter(Boolean).join(" | ");
   return `${details}\n\n${req.wake.prompt}`;
 }
 
-export function defaultDeliverWake(req: WakeDeliveryRequest): Promise<WakeDeliveryResult> {
+export async function defaultDeliverWake(
+  req: WakeDeliveryRequest,
+  jobsDirPath?: string,
+): Promise<WakeDeliveryResult> {
+  const liveRes = await tryDeliverLiveWake({
+    dir: jobsDirPath,
+    sessionId: req.wake.session,
+    payload: {
+      type: "wake",
+      jobId: req.jobId,
+      group: req.group,
+      outcome: req.outcome,
+      prompt: buildWakePrompt(req, { live: true }),
+      ...(req.wake.model ? { model: req.wake.model } : {}),
+    },
+  });
+  if (liveRes.delivered) {
+    return { ok: true };
+  }
+  if (!liveRes.fallback) {
+    return { ok: false, error: liveRes.error };
+  }
+
   return new Promise((resolve) => {
     const dir = scheduleDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -147,7 +171,7 @@ export class JobsController {
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5000;
     this.backoffBaseMs = options.backoffBaseMs ?? 15_000;
     this.maxBackoffMs = options.maxBackoffMs ?? 5 * 60_000;
-    this.deliverWake = options.deliverWake ?? defaultDeliverWake;
+    this.deliverWake = options.deliverWake ?? ((req) => defaultDeliverWake(req, this.dir));
     this.sendNotify = options.sendNotify ?? defaultSendNotify;
   }
 

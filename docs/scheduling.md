@@ -104,8 +104,12 @@ record that directory. No installed units or sidecars are migrated automatically
 ## Managed jobs
 
 `extensions/jobs.ts` provides `job_launch`, `job_list`, `job_status`, `job_stop`,
-and the worker-pipeline tools `pipeline_launch`, `pipeline_list`, `pipeline_status`,
-`pipeline_approve`, and `pipeline_cancel`. Launch requires a caller-generated
+`job_wait`, and the worker-pipeline tools `pipeline_launch`, `pipeline_list`,
+`pipeline_status`, `pipeline_wait`, `pipeline_approve`, and `pipeline_cancel`.
+For short sub-jobs while interactive, prefer launching without `wake` and
+calling `job_wait` (or `pipeline_wait`, which also returns when a pipeline
+pauses in `awaiting_approval`); cancelling a wait (Ctrl+C) leaves the detached
+systemd job(s) running. Launch requires a caller-generated
 lowercase UUID v4, a group, argv with an absolute executable, and an absolute
 working directory (the session cwd by default). Reuse the same UUID and identical
 inputs when retrying a launch. A different input under the same UUID is rejected.
@@ -195,8 +199,18 @@ installed via `make install-systemd`).
   atomically moves `delivery_state` from `armed` to `pending` in the same
   transaction that commits any terminal job state, eliminating the crash window
   between job exit and queueing delivery.
-- **Durable at-least-once delivery**: pass `wake: { session?, prompt, maxRetries?, model? }`
-  to `job_launch` (or `pipeline_launch`). The controller runs
+- **Live-session-aware + durable at-least-once delivery**: pass
+  `wake: { session?, prompt, maxRetries?, model? }` to `job_launch` (or
+  `pipeline_launch`). Interactive Pi sessions running `extensions/jobs.ts`
+  listen on a private Unix socket at `PI_JOBS_DIR/live/<session>.sock` (`0600`,
+  or a SHA-256 fallback if the path would exceed Unix socket length limits).
+  When delivering a wake, the controller tries that live socket first; if the
+  interactive session is attached, `extensions/jobs.ts` injects the wake prompt
+  in-process via `pi.sendUserMessage(..., { deliverAs: "followUp" })` so the
+  CLI stays in sync without forking the session tree (note: live delivery uses
+  the active session's model and notes any requested `wake.model` in the wake
+  header). If no live session is reachable (`ENOENT` / `ECONNREFUSED`), the
+  controller falls back to
   `flock -n -E 75 <session-lock> timeout 30m pi --session <id> --print <prompt>`
   sharing the schedule session lock. Busy sessions (`exit 75`) or transient
   failures transition back to `pending` with exponential backoff up to
@@ -204,9 +218,11 @@ installed via `make install-systemd`).
   and fires a best-effort `notify-send` desktop alert.
 - **Crash recovery & idempotency**: on startup, the controller recovers any row
   stuck in `delivering` as a failed attempt (retry or dead-letter). Because a
-  crash can occur after `pi` starts and before acknowledgment is persisted,
-  delivery is at-least-once and wake prompts must be idempotent. As with
-  `schedule_wake`, `flock` does not detect interactive Pi sessions.
+  crash can occur after `pi` starts (or after a live wake is sent) and before
+  acknowledgment is persisted, delivery is at-least-once and wake prompts must
+  be idempotent. For headless fallback, as with `schedule_wake`, `flock` does
+  not detect interactive Pi sessions that do not have `extensions/jobs.ts`
+  loaded.
 
 ## Worker pipelines
 

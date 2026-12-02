@@ -1,6 +1,8 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { runJobOperation } from "../src/jobs/bridge.ts";
+import { runJobOperation, runJobOperationAsync } from "../src/jobs/bridge.ts";
+import { isValidSessionId, startLiveSessionServer, type LiveSessionServer } from "../src/jobs/live.ts";
+import { waitForJobs, waitForPipeline, type JobStatusLike, type PipelineStatusLike } from "../src/jobs/wait.ts";
 
 function result(value: unknown) {
   const text = JSON.stringify(value, null, 2);
@@ -8,9 +10,48 @@ function result(value: unknown) {
 }
 
 export default function (pi: ExtensionAPI) {
+  let liveServer: LiveSessionServer | null = null;
+  let liveSeq = 0;
+
+  async function stopLiveServer() {
+    liveSeq += 1;
+    const prev = liveServer;
+    liveServer = null;
+    if (prev) {
+      await prev.close().catch(() => {});
+    }
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    await stopLiveServer();
+    if (!ctx.hasUI) return;
+    const sessionId = ctx.sessionManager.getSessionId?.();
+    if (!sessionId || !isValidSessionId(sessionId)) return;
+    const seq = liveSeq;
+    try {
+      const srv = await startLiveSessionServer({
+        sessionId,
+        onWake(payload) {
+          pi.sendUserMessage(payload.prompt, { deliverAs: "followUp" });
+        },
+      });
+      if (seq !== liveSeq) {
+        await srv.close().catch(() => {});
+        return;
+      }
+      liveServer = srv;
+    } catch {
+      // Live wake delivery is best-effort; controller falls back to headless wake.
+    }
+  });
+
+  pi.on("session_shutdown", async () => {
+    await stopLiveServer();
+  });
+
   pi.registerTool({
     name: "job_launch", label: "Launch Managed Job",
-    description: "Launch an owned systemd user service. Supply a new UUID v4 as an idempotency key and reuse it for retries. Runs argv directly, without a shell; specify a shell explicitly if needed. Optionally supply wake for durable at-least-once completion delivery via pi-jobs-controller. Never launch training without user approval.",
+    description: "Launch an owned systemd user service. Supply a new UUID v4 as an idempotency key and reuse it for retries. Runs argv directly, without a shell; specify a shell explicitly if needed. For short sub-jobs while interactive, launch without wake and call job_wait; supply wake for long-running or unattended jobs (delivered in-process if this interactive session stays open, or via headless pi --session fallback if closed). Never launch training without user approval.",
     parameters: Type.Object({
       id: Type.String({ description: "Caller-generated lowercase UUID v4; never reuse for different inputs." }),
       group: Type.String({ description: "Project/group label (letters, digits, dot, underscore, hyphen)." }),
@@ -74,8 +115,29 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "job_wait", label: "Wait for Managed Jobs",
+    description: "Wait in-process until one or more managed jobs reach a terminal state (succeeded, failed, cancelled, interrupted) or timeoutSeconds elapses. Preferred over wake for short interactive sub-jobs so results stay in the live CLI session. Cancelling the wait (Ctrl+C) does not stop the underlying systemd job(s).",
+    parameters: Type.Object({
+      ids: Type.Array(Type.String(), { minItems: 1, maxItems: 32, description: "One or more managed job UUIDs to wait on." }),
+      timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 3600, description: "Maximum seconds to wait before returning current statuses (default 600)." })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, signal, onUpdate) {
+      const waitResult = await waitForJobs<JobStatusLike>({
+        ids: p.ids,
+        timeoutSeconds: p.timeoutSeconds,
+        signal,
+        fetchStatus: (id, sig) => runJobOperationAsync<JobStatusLike>("status", { id }, sig),
+        onProgress(summary, jobs) {
+          onUpdate?.({ content: [{ type: "text", text: summary }], details: { jobs } });
+        },
+      });
+      return result(waitResult);
+    },
+  });
+
+  pi.registerTool({
     name: "pipeline_launch", label: "Launch Worker Pipeline",
-    description: "Launch a statechart-driven diagnose -> [optional approval] -> implement -> review worker pipeline managed by pi-jobs-controller. Stage argv entries may reference {{diagnose.log}}, {{diagnose.jobId}}, {{implement.log}}, {{implement.jobId}}.",
+    description: "Launch a statechart-driven diagnose -> [optional approval] -> implement -> review worker pipeline managed by pi-jobs-controller. Stage argv entries may reference {{diagnose.log}}, {{diagnose.jobId}}, {{implement.log}}, {{implement.jobId}}. For interactive sessions, call pipeline_wait to wait for completion or awaiting_approval, or supply wake for background delivery (delivered in-process while interactive, or via headless fallback if closed).",
     parameters: Type.Object({
       id: Type.String({ description: "Caller-generated lowercase UUID v4 idempotency key." }),
       group: Type.String({ description: "Project/group label." }),
@@ -149,6 +211,38 @@ export default function (pi: ExtensionAPI) {
         ...p,
         ...(ownerSession ? { ownerSession } : {}),
       }));
+    },
+  });
+
+  pi.registerTool({
+    name: "pipeline_wait", label: "Wait for Worker Pipeline",
+    description: "Wait in-process until a worker pipeline reaches awaiting_approval, completed, failed, or cancelled, or timeoutSeconds elapses. Cancelling the wait (Ctrl+C) does not cancel the pipeline.",
+    parameters: Type.Object({
+      id: Type.String({ description: "Worker pipeline UUID to wait on." }),
+      timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 3600, description: "Maximum seconds to wait before returning current status (default 600)." })),
+      allSessions: Type.Optional(Type.Boolean({ description: "Allow waiting on a pipeline owned by a different session (default false)." })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, signal, onUpdate, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      const waitResult = await waitForPipeline<PipelineStatusLike>({
+        id: p.id,
+        timeoutSeconds: p.timeoutSeconds,
+        signal,
+        fetchStatus: (id, sig) =>
+          runJobOperationAsync<PipelineStatusLike>(
+            "pipeline_status",
+            {
+              id,
+              allSessions: p.allSessions,
+              ...(ownerSession ? { ownerSession } : {}),
+            },
+            sig,
+          ),
+        onProgress(summary, pipeline) {
+          onUpdate?.({ content: [{ type: "text", text: summary }], details: { pipeline } });
+        },
+      });
+      return result(waitResult);
     },
   });
 

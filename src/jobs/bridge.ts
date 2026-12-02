@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -57,4 +57,79 @@ export function runJobOperation<T = unknown>(operation: JobOperation, input?: un
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export function runJobOperationAsync<T = unknown>(
+  operation: JobOperation,
+  input?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("aborted"));
+  }
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pi-jobs-io-"));
+  const resultPath = path.join(dir, "result.json");
+  let nodeBin: string;
+  try {
+    nodeBin = findNode();
+  } catch (err) {
+    rmSync(dir, { recursive: true, force: true });
+    return Promise.reject(err);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      try { rmSync(dir, { recursive: true, force: true }); } catch {}
+    };
+    const finish = (err: Error | null, value?: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      cleanup();
+      if (err) reject(err);
+      else resolve(value as T);
+    };
+
+    const child = spawn(nodeBin, ["--experimental-strip-types", cli, resultPath], {
+      stdio: ["pipe", "ignore", "pipe"],
+      env: { ...process.env, NODE_OPTIONS: "" },
+    });
+
+    const onAbort = () => {
+      try { child.kill("SIGTERM"); } catch {}
+      finish(new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish(new Error("jobs CLI subprocess timed out"));
+    }, 120_000);
+    timer.unref?.();
+
+    let stderr = "";
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 16_384) stderr += chunk.toString();
+    });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(JSON.stringify({ operation, input }));
+
+    child.once("error", (err) => {
+      finish(new Error(`jobs CLI subprocess failed: ${err.message}`));
+    });
+    child.once("exit", (code, sig) => {
+      if (code !== 0) {
+        finish(new Error(stderr.trim() || `jobs CLI exited ${code ?? sig}`));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(resultPath, "utf8")) as T;
+        finish(null, parsed);
+      } catch (err) {
+        finish(new Error(`jobs CLI result unreadable: ${err instanceof Error ? err.message : String(err)}`));
+      }
+    });
+  });
 }
