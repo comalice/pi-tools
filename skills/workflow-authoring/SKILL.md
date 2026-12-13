@@ -378,6 +378,19 @@ Run tests with `node --experimental-strip-types --test path/to/test.ts`.
 - **Rewriting a running chart.** A workflow is pinned to its chart at launch: editing the source mid-run changes nothing. The daemon verifies a source hash on restart and dead-letters the workflow row if the file no longer matches. New workflows pick up new source.
 - **Expecting other terminal labels.** Terminal states are always `completed`, `failed`, or `cancelled`. Child workflow terminals arrive as `child.terminal` events with one of these three states.
 
+## Where charts live
+
+`workflow_launch` resolves a chart by name (`<name>.chart.ts`) against two tiers, in order:
+
+1. **Project:** `<cwd>/.agents/workflows/` — charts owned by the project you launched pi in. No upward walk: cwd is fixed at launch, and that directory is the only search target.
+2. **User global:** `~/.pi/agent/workflows/` (honors `PI_CODING_AGENT_DIR`). Charts available to every project on the machine.
+
+First match wins. The tool reports the resolved absolute path, so a chart's provenance is visible at launch. A project chart with the same name as a global chart shadows it.
+
+Globally useful charts are promoted into the pi-tools repo's `workflows/` directory and installed with `make install-workflows`, which symlinks each `*.chart.ts` into `~/.pi/agent/workflows/`. The controller knows only the two tiers; there is no hardcoded pi-tools search path. See `workflows/README.md` in pi-tools for the promotion flow.
+
+Chart pinning interacts with updates: editing a chart on disk changes nothing for running workflows. A restarted workflow whose pinned source (`chart_hash`) no longer matches the file is dead-lettered rather than resumed on new source.
+
 ## Tool surface
 
 Workflows are created and driven through `pi` tools registered in `extensions/jobs.ts`:

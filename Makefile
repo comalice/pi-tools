@@ -4,13 +4,16 @@ PI_WIKI_BIND ?= 127.0.0.1
 PI_HUB_BIND ?= 127.0.0.1
 PI_HUB_PORT ?= 6342
 SYSTEMD_USER_DIR := $(HOME)/.config/systemd/user
+PI_AGENT_DIR ?= $(HOME)/.pi/agent
+WORKFLOWS_TARGET := $(PI_AGENT_DIR)/workflows
 UNITS := pi-wiki-serve.service pi-memory-hub.service pi-memory-ingest.service pi-memory-ingest.timer \
          pi-memory-vector-refresh.service pi-memory-vector-refresh.timer \
          pi-dream.service pi-dream.timer pi-jobs-controller.service
 SPOKE_UNITS := pi-memory-push.service pi-memory-push.timer
 
 .PHONY: run ingest maintain dream status test \
-        install-systemd uninstall-systemd install-spoke uninstall-spoke systemd-status install-bin
+        install-systemd uninstall-systemd install-spoke uninstall-spoke systemd-status install-bin \
+        install-workflows uninstall-workflows
 
 # --- Running things directly -------------------------------------------------
 
@@ -112,6 +115,24 @@ uninstall-systemd: ## Disable and remove the user systemd units
 	@for unit in $(UNITS); do rm -f $(SYSTEMD_USER_DIR)/$$unit; done
 	systemctl --user daemon-reload
 	@echo "units removed"
+
+install-workflows: ## Symlink packaged workflow charts into the user-global chart tier
+	@mkdir -p $(WORKFLOWS_TARGET)
+	@shopt -s nullglob; found=0; \
+	for chart in $(REPO)/workflows/*.chart.ts; do \
+	  ln -sf "$$chart" $(WORKFLOWS_TARGET)/; \
+	  echo "linked $$(basename $$chart)"; found=1; \
+	done; \
+	[ $$found -eq 1 ] || echo "no packaged charts in workflows/ — nothing linked"
+	@echo "charts now resolve from $(WORKFLOWS_TARGET); project tier is <cwd>/.agents/workflows"
+
+uninstall-workflows: ## Remove packaged chart symlinks from the user-global chart tier
+	@shopt -s nullglob; \
+	for chart in $(REPO)/workflows/*.chart.ts; do \
+	  target=$(WORKFLOWS_TARGET)/$$(basename $$chart); \
+	  if [ -L "$$target" ]; then rm -f "$$target"; echo "unlinked $$(basename $$chart)"; fi; \
+	done; \
+	echo "hand-placed charts in $(WORKFLOWS_TARGET) were left alone"
 
 systemd-status: ## Show unit and timer status
 	@systemctl --user status pi-wiki-serve.service pi-memory-hub.service pi-jobs-controller.service --no-pager -l | head -30 || true

@@ -14,3 +14,4 @@ Tools, extensions, and skills for pi: memory archive, wiki, entity layer, dream/
 - `.scratch/maps/` — wayfinder maps (active: `memory-everywhere`)
 - `skills/VENDORED.md` — provenance and adaptation notes for vendored skills
 - `deploy/systemd/` — unit templates; install via the Makefile
+- `workflows/` — packaged global workflow charts; install via `make install-workflows` (design: `docs/adr/0001-agent-workflows.md`, authoring: `skills/workflow-authoring/`)
