@@ -71,12 +71,14 @@ export class ChartHashMismatchError extends Error {
 const chartNamePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export function projectChartDir(cwd: string): string {
-  return path.join(cwd, ".agents", "workflows");
+  // Resolved so a relative cwd or PI_CODING_AGENT_DIR can never yield a
+  // relative sourcePath (ADR 0001: absolute paths only).
+  return path.join(path.resolve(cwd), ".agents", "workflows");
 }
 
 export function userChartDir(): string {
   const base = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-  return path.join(base, "workflows");
+  return path.join(path.resolve(base), "workflows");
 }
 
 export interface ResolvedChart {
@@ -101,20 +103,22 @@ export function resolveChart(chart: string, cwd: string): ResolvedChart {
   const fileName = `${chart}.chart.ts`;
   const project = path.join(projectChartDir(cwd), fileName);
   const user = path.join(userChartDir(), fileName);
+  const searched: string[] = [];
   for (const [candidate, tier] of [[project, "project"], [user, "user"]] as const) {
+    searched.push(candidate);
     const st = statSync(candidate, { throwIfNoEntry: false });
-    if (st?.isFile()) return { sourcePath: candidate, tier, searched: [project, user] };
+    if (st?.isFile()) return { sourcePath: candidate, tier, searched };
   }
-  throw new Error(`chart "${chart}" not found; searched: ${project}, ${user}`);
+  throw new Error(`chart "${chart}" not found; searched: ${searched.join(", ")}`);
 }
 
 export function chartSourceHash(source: string | Uint8Array): string {
   return createHash("sha256").update(source).digest("hex");
 }
 
-export function readChartSource(sourcePath: string): { source: string; hash: string } {
-  const source = readFileSync(sourcePath, "utf8");
-  return { source, hash: chartSourceHash(source) };
+/** Hash the raw bytes: UTF-8 decoding is lossy and could mask byte-level edits. */
+export function readChartSource(sourcePath: string): { hash: string } {
+  return { hash: chartSourceHash(readFileSync(sourcePath)) };
 }
 
 function validateEventTypeContract(value: unknown, index: number): WorkflowEventTypeContract {
@@ -144,6 +148,17 @@ function validateModule(mod: Record<string, unknown>, sourcePath: string): Workf
   if (typeof chart.id !== "string" || !chart.id) throw new Error(`chart module ${sourcePath}: chart.id must be a non-empty string`);
   if (!chart.root || typeof chart.root !== "object") throw new Error(`chart module ${sourcePath}: chart.root must be an object`);
   const eventTypes = (mod.eventTypes as unknown[]).map(validateEventTypeContract);
+  const seenTypes = new Set<string>();
+  for (const contract of eventTypes) {
+    if (seenTypes.has(contract.type)) throw new Error(`chart module ${sourcePath}: duplicate eventTypes entry "${contract.type}"`);
+    seenTypes.add(contract.type);
+  }
+  const root = chart.root as Record<string, unknown>;
+  if ((root.type === "compound" || root.type === "parallel" || root.type === undefined) && !root.states) {
+    // Root kinds that contain children must declare them; catching this at
+    // load time beats throwing mid-job from the kernel.
+    throw new Error(`chart module ${sourcePath}: chart.root must declare child states`);
+  }
   return {
     chart: mod.chart as Chart<never, never, never>,
     eventTypes,
@@ -161,7 +176,7 @@ function validateModule(mod: Record<string, unknown>, sourcePath: string): Workf
  * than loading a different graph (ADR 0001: staleness is version pinning).
  */
 export async function loadChartModule(sourcePath: string, expectedHash?: string): Promise<LoadedChart> {
-  const { source, hash } = readChartSource(sourcePath);
+  const { hash } = readChartSource(sourcePath);
   if (expectedHash !== undefined && hash !== expectedHash) {
     throw new ChartHashMismatchError(sourcePath, expectedHash, hash);
   }
@@ -172,6 +187,13 @@ export async function loadChartModule(sourcePath: string, expectedHash?: string)
     throw new Error(`chart module ${sourcePath} failed to load: ${e instanceof Error ? e.message : String(e)}`);
   }
   if (!mod || typeof mod !== "object") throw new Error(`chart module ${sourcePath} did not export a module object`);
+  // The ESM loader re-read the file; if the source changed while it was being
+  // evaluated, the evaluated code does not match the hash we pinned. Refuse
+  // rather than bind a workflow to code its hash does not describe.
+  const afterHash = readChartSource(sourcePath).hash;
+  if (afterHash !== hash) {
+    throw new ChartHashMismatchError(sourcePath, hash, afterHash);
+  }
   const module = validateModule(mod as Record<string, unknown>, sourcePath);
   return { sourcePath, chartHash: hash, module };
 }
