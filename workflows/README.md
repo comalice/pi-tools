@@ -12,8 +12,8 @@ The search order and resolution rules are defined in ADR 0001
 ## Promoting a chart
 
 1. Copy the chart from a project's `.agents/workflows/<name>.chart.ts` into this
-   directory, and add or update its `node:test` file (convention: a test file next
-   to the chart, run with `node --experimental-strip-types --test`).
+   directory, and add or update its `node:test` file under `tests/` (the repo runs
+   `tests/*.test.ts` via `npm test`; the pipeline chart follows the same split).
 2. Run `make install-workflows` to link it locally; run `npm test` before committing.
 3. Commit. Other machines pick it up with `git pull && make install-workflows`.
 

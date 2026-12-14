@@ -1,30 +1,42 @@
-import type { Chart, Snapshot } from "/home/albert/git/pi-tools/src/statechart/core.ts";
-import { initialSnapshot, step, matches } from "/home/albert/git/pi-tools/src/statechart/core.ts";
+import type { Chart, Snapshot } from "../src/statechart/core.ts";
+import { initialSnapshot, matches } from "../src/statechart/core.ts";
 
 type JsonSchema = Record<string, unknown>;
 interface EventTypeContract { type: string; description: string; payload: JsonSchema; }
+type DeliveryState = "armed" | "pending" | "delivering" | "acked" | "dead_lettered" | "skipped";
 
 export type WorkflowInput = {
   workflowId: string;
   group: string;
-  jobs: { id: string; argv: string[] }[];
+  /** Absolute working directory the engine injects; used as the default child cwd. */
+  cwd?: string;
+  jobs: { id: string; argv: string[]; cwd?: string }[];
   wake?: { session?: string; prompt: string; maxRetries?: number; model?: string };
 };
 
 type JobTerminalInfo = {
-  jobId: string; status: "succeeded" | "failed" | "cancelled" | "interrupted";
-  exitCode: number | null; signal: string | null; error: string | null; finished: string; log: string;
+  jobId: string;
+  status: "succeeded" | "failed" | "cancelled" | "interrupted";
+  exitCode: number | null;
+  signal: string | null;
+  error: string | null;
+  finished: string;
+  log: string;
+  nextJobId?: string;
 };
 
 type Context = {
-  workflowId: string; group: string;
+  workflowId: string;
+  group: string;
   pending: string[];
   results: Record<string, "succeeded" | "failed">;
   terminalState: "completed" | "failed" | "cancelled" | null;
   wake: WorkflowInput["wake"] | null;
   finished: string | null;
-  deliveryAttempts: number; maxRetries: number;
-  lastDeliveryError: string | null; nextDeliveryAt: string | null;
+  deliveryAttempts: number;
+  maxRetries: number;
+  lastDeliveryError: string | null;
+  nextDeliveryAt: string | null;
   notified: boolean;
 };
 
@@ -44,6 +56,10 @@ export type Effect =
 export const eventTypes: readonly EventTypeContract[] = [
   { type: "cancel", description: "Cancel the workflow and stop any running child jobs.", payload: { type: "object", additionalProperties: false } },
 ];
+
+function terminalState(c: Context): string {
+  return c.terminalState ?? "failed";
+}
 
 export const chart: Chart<Context, Event, Effect> = {
   id: "fan-out",
@@ -71,8 +87,8 @@ export const chart: Chart<Context, Event, Effect> = {
                   guard: (c, e) => c.pending.includes(e.jobId) && c.pending.length === 1,
                   assign: (c, e) => {
                     const results = { ...c.results, [e.jobId]: e.status === "succeeded" ? "succeeded" : "failed" };
-                    const terminalState = Object.values(results).every((r) => r === "succeeded") ? "completed" : "failed";
-                    return { ...c, pending: [], results, finished: e.finished, terminalState };
+                    const terminalStateValue = Object.values(results).every((r) => r === "succeeded") ? "completed" : "failed";
+                    return { ...c, pending: [], results, finished: e.finished, terminalState: terminalStateValue };
                   },
                 },
               ],
@@ -95,12 +111,22 @@ export const chart: Chart<Context, Event, Effect> = {
                 {
                   target: "cancelling",
                   guard: (c, e) => c.pending.includes(e.jobId) && c.pending.length > 1,
-                  assign: (c, e) => ({ ...c, pending: c.pending.filter((id) => id !== e.jobId), results: { ...c.results, [e.jobId]: "failed" } }),
+                  assign: (c, e) => ({
+                    ...c,
+                    pending: c.pending.filter((id) => id !== e.jobId),
+                    results: { ...c.results, [e.jobId]: "failed" },
+                  }),
                 },
                 {
                   target: "cancelled",
                   guard: (c, e) => c.pending.includes(e.jobId) && c.pending.length === 1,
-                  assign: (c, e) => ({ ...c, pending: [], results: { ...c.results, [e.jobId]: "failed" }, finished: e.finished, terminalState: "cancelled" }),
+                  assign: (c, e) => ({
+                    ...c,
+                    pending: [],
+                    results: { ...c.results, [e.jobId]: "failed" },
+                    finished: e.finished,
+                    terminalState: "cancelled",
+                  }),
                 },
               ],
             },
@@ -121,7 +147,7 @@ export const chart: Chart<Context, Event, Effect> = {
                 target: "delivering",
                 guard: (c) => c.wake !== null && c.deliveryAttempts < c.maxRetries,
                 assign: (c) => ({ ...c, deliveryAttempts: c.deliveryAttempts + 1, nextDeliveryAt: null }),
-                effects: [(c) => c.wake ? { type: "wake.deliver", workflowId: c.workflowId, attempt: c.deliveryAttempts, state: c.terminalState ?? "failed", wake: c.wake } : null],
+                effects: [(c) => c.wake ? { type: "wake.deliver", workflowId: c.workflowId, attempt: c.deliveryAttempts, state: terminalState(c), wake: c.wake } : null],
               },
             },
           },
@@ -137,7 +163,7 @@ export const chart: Chart<Context, Event, Effect> = {
                 {
                   target: "dead_lettered",
                   assign: (c, e) => ({ ...c, lastDeliveryError: e.error, nextDeliveryAt: null, notified: true }),
-                  effects: [(c) => ({ type: "notify.dead_letter", workflowId: c.workflowId, group: c.group, state: c.terminalState ?? "failed", error: c.lastDeliveryError })],
+                  effects: [(c) => ({ type: "notify.dead_letter", workflowId: c.workflowId, group: c.group, state: terminalState(c), error: c.lastDeliveryError })],
                 },
               ],
             },
@@ -195,11 +221,20 @@ export function createSnapshot(input: WorkflowInput) {
     notified: false,
   };
   const { snapshot, effects } = initialSnapshot(chart, ctx);
+  // The engine injects an absolute workflow cwd; per-job cwd wins when given.
+  // The "." fallback is only reachable from a bare kernel replay, never a launch.
+  const defaultCwd = input.cwd ?? ".";
   return {
     snapshot,
     effects: [
       ...effects,
-      ...input.jobs.map((j) => ({ type: "job.launch" as const, jobId: j.id, argv: j.argv as readonly string[], cwd: ".", group: input.group })),
+      ...input.jobs.map((j) => ({
+        type: "job.launch" as const,
+        jobId: j.id,
+        argv: j.argv as readonly string[],
+        cwd: j.cwd ?? defaultCwd,
+        group: input.group,
+      })),
     ],
   };
 }

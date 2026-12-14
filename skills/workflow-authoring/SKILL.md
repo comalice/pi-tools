@@ -108,12 +108,16 @@ The kernel is in `src/statechart/core.ts`. Authors do not edit it, but must unde
 ## Example: fan-out workflow
 
 ```ts
-import type { Chart, Snapshot } from "../../../src/statechart/core.ts";
-import { initialSnapshot, step, matches } from "../../../src/statechart/core.ts";
+// Kernel import depth depends on where the chart lives; this is the packaged
+// workflows/fan-out.chart.ts, one level below the repo root.
+import type { Chart, Snapshot } from "../src/statechart/core.ts";
+import { initialSnapshot, matches } from "../src/statechart/core.ts";
 
 export type WorkflowInput = {
   workflowId: string;
   group: string;
+  /** Absolute working directory the engine injects; the default child-job cwd. */
+  cwd?: string;
   jobs: { id: string; argv: string[]; cwd?: string }[];
   wake?: { session?: string; prompt: string; maxRetries?: number; model?: string };
 };
@@ -300,7 +304,9 @@ export function createSnapshot(input: WorkflowInput) {
     notified: false,
   };
   const { snapshot, effects } = initialSnapshot(chart, ctx);
-  const defaultCwd = "."; // Controller will replace with workflow cwd if needed.
+  // The engine injects an absolute workflow cwd; a per-job cwd wins when given.
+  // The "." fallback is only reachable from a bare kernel replay, never a launch.
+  const defaultCwd = input.cwd ?? ".";
   return {
     snapshot,
     effects: [
@@ -347,24 +353,28 @@ export function eventForJobTerminal(job: JobTerminalInfo): Event | null {
 
 ## Testing convention
 
-Write a `node:test` file next to the chart module. Replay events and assert on state and effects:
+Write a `node:test` file under the pi-tools repo's `tests/` directory (that is what
+`npm test` runs), importing the chart by relative path. Replay events and assert on
+state and effects. The packaged `fan-out` chart and its `tests/workflow-fanout.test.ts`
+are a worked example.
 
 ```ts
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chart, createSnapshot, stateFromSnapshot } from "./my.chart.ts";
-import { step } from "../../src/statechart/core.ts";
+import { step } from "../src/statechart/core.ts";
+import { chart, createSnapshot, stateFromSnapshot } from "../workflows/my.chart.ts";
 
 describe("my workflow", () => {
   it("completes when all jobs succeed", () => {
-    let { snapshot } = createSnapshot({ workflowId: "w1", group: "g", jobs: [{ id: "j1", argv: ["true"] }] });
+    let { snapshot } = createSnapshot({ workflowId: "w1", group: "g", cwd: "/abs", jobs: [{ id: "j1", argv: ["true"] }] });
     snapshot = step(chart, snapshot, { type: "job.terminal", jobId: "j1", status: "succeeded", exitCode: 0, signal: null, error: null, finished: new Date().toISOString(), log: "" }).snapshot;
     assert.equal(stateFromSnapshot(snapshot), "completed");
   });
 });
 ```
 
-Run tests with `node --experimental-strip-types --test path/to/test.ts`.
+A project-local chart can still be exercised by a throwaway script, but anything
+meant to persist belongs in `tests/` so `npm test` covers it.
 
 ## Common pitfalls
 
