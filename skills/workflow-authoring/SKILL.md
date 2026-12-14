@@ -1,6 +1,6 @@
 ---
 name: workflow-authoring
-description: REQUIRED when authoring or editing a pi workflow chart module. Triggers: workflow, workflow chart, workflow_launch, custom pipeline, agent-created workflow, port pipeline to workflow.
+description: "REQUIRED when authoring or editing a pi workflow chart module. Triggers: workflow, workflow chart, workflow_launch, custom pipeline, agent-created workflow, port pipeline to workflow."
 ---
 
 # Workflow authoring
