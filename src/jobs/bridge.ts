@@ -13,7 +13,12 @@ export type JobOperation =
   | "pipeline_list"
   | "pipeline_status"
   | "pipeline_approve"
-  | "pipeline_cancel";
+  | "pipeline_cancel"
+  | "workflow_launch"
+  | "workflow_list"
+  | "workflow_status"
+  | "workflow_cancel"
+  | "workflow_send_event";
 
 const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
 let pathNode: string | undefined;

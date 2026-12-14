@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { runJobOperation, runJobOperationAsync } from "../src/jobs/bridge.ts";
 import { isValidSessionId, startLiveSessionServer, type LiveSessionServer } from "../src/jobs/live.ts";
-import { waitForJobs, waitForPipeline, type JobStatusLike, type PipelineStatusLike } from "../src/jobs/wait.ts";
+import { waitForJobs, waitForPipeline, waitForWorkflow, type JobStatusLike, type PipelineStatusLike, type WorkflowStatusLike } from "../src/jobs/wait.ts";
 
 function result(value: unknown) {
   const text = JSON.stringify(value, null, 2);
@@ -259,6 +260,135 @@ export default function (pi: ExtensionAPI) {
         ...p,
         ...(ownerSession ? { ownerSession } : {}),
       }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_launch", label: "Launch Workflow",
+    description: "Launch a chart-driven workflow on the generic workflow engine. The chart is a TypeScript module (project .agents/workflows or user ~/.pi/agent/workflows tier, or an absolute path ending in .chart.ts) pinned by source hash for the workflow's lifetime. Supply a new UUID v4 as idempotency key; input must be JSON-serializable. For interactive sessions, call workflow_wait to wait for completion, or supply wake for background delivery.",
+    parameters: Type.Object({
+      group: Type.String({ description: "Project/group label (letters, digits, dot, underscore, hyphen)." }),
+      chart: Type.String({ description: "Chart name resolved through the two-tier search, or an absolute path ending in .chart.ts." }),
+      cwd: Type.Optional(Type.String({ description: "Absolute working directory; defaults to current session cwd." })),
+      input: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Chart-specific JSON-serializable input." })),
+      wake: Type.Optional(Type.Object({
+        session: Type.Optional(Type.String({ description: "Session id to wake when the workflow reaches a terminal state (default: current session)." })),
+        prompt: Type.String({ minLength: 1, maxLength: 4000, description: "Idempotent wake prompt delivered on completion/failure/cancellation." }),
+        maxRetries: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
+        model: Type.Optional(Type.String()),
+      }, { additionalProperties: false })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, _signal, _update, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      const wake = p.wake ? { ...p.wake, session: p.wake.session ?? ownerSession } : undefined;
+      return result(runJobOperation("workflow_launch", {
+        id: randomUUID(),
+        group: p.group,
+        chart: p.chart,
+        cwd: p.cwd ?? ctx.sessionManager.getCwd(),
+        ...(p.input !== undefined ? { input: p.input } : {}),
+        ...(ownerSession ? { ownerSession } : {}),
+        ...(wake ? { wake } : {}),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_list", label: "List Workflows",
+    description: "List workflows on the generic engine, scoped to the current session by default. Filter by group or chart kind.",
+    parameters: Type.Object({
+      group: Type.Optional(Type.String()),
+      kind: Type.Optional(Type.String({ description: "Filter by chart id (the workflow kind)." })),
+      allSessions: Type.Optional(Type.Boolean({ description: "Include workflows owned by other sessions (default false)." })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, _signal, _update, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      return result(runJobOperation("workflow_list", {
+        ...p,
+        ...(ownerSession ? { ownerSession } : {}),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_status", label: "Workflow Status",
+    description: "Inspect a workflow's state, chart pin, context, child jobs, and delivery state. Scoped to the current session by default.",
+    parameters: Type.Object({
+      id: Type.String(),
+      allSessions: Type.Optional(Type.Boolean({ description: "Allow inspecting a workflow owned by a different session (default false)." })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, _signal, _update, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      return result(runJobOperation("workflow_status", {
+        ...p,
+        ...(ownerSession ? { ownerSession } : {}),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_cancel", label: "Cancel Workflow",
+    description: "Cancel a workflow, stepping its chart's cancel transition and stopping active child work.",
+    parameters: Type.Object({
+      id: Type.String(),
+      allSessions: Type.Optional(Type.Boolean()),
+    }, { additionalProperties: false }),
+    async execute(_id, p, _signal, _update, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      return result(runJobOperation("workflow_cancel", {
+        ...p,
+        ...(ownerSession ? { ownerSession } : {}),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_send_event", label: "Send Workflow Event",
+    description: "Send an event declared in the chart's eventTypes contract into a running workflow. The payload is validated against the chart's JSON Schema before stepping. Controller-generated events (job.terminal, child.terminal, delivery.*) cannot be sent.",
+    parameters: Type.Object({
+      id: Type.String(),
+      type: Type.String({ description: "Event type declared in the chart's eventTypes contract." }),
+      payload: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Event payload; validated against the chart's schema." })),
+      allSessions: Type.Optional(Type.Boolean()),
+    }, { additionalProperties: false }),
+    async execute(_id, p, _signal, _update, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      return result(runJobOperation("workflow_send_event", {
+        ...p,
+        ...(ownerSession ? { ownerSession } : {}),
+      }));
+    },
+  });
+
+  pi.registerTool({
+    name: "workflow_wait", label: "Wait for Workflow",
+    description: "Wait in-process until a workflow reaches a terminal state (completed, failed, cancelled) or timeoutSeconds elapses. Cancelling the wait (Ctrl+C) does not cancel the workflow.",
+    parameters: Type.Object({
+      id: Type.String({ description: "Workflow UUID to wait on." }),
+      timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 3600, description: "Maximum seconds to wait before returning current status (default 600)." })),
+      allSessions: Type.Optional(Type.Boolean({ description: "Allow waiting on a workflow owned by a different session (default false)." })),
+    }, { additionalProperties: false }),
+    async execute(_id, p, signal, onUpdate, ctx) {
+      const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
+      const waitResult = await waitForWorkflow<WorkflowStatusLike>({
+        id: p.id,
+        timeoutSeconds: p.timeoutSeconds,
+        signal,
+        fetchStatus: (id, sig) =>
+          runJobOperationAsync<WorkflowStatusLike>(
+            "workflow_status",
+            {
+              id,
+              allSessions: p.allSessions,
+              ...(ownerSession ? { ownerSession } : {}),
+            },
+            sig,
+          ),
+        onProgress(summary, workflow) {
+          onUpdate?.({ content: [{ type: "text", text: summary }], details: { workflow } });
+        },
+      });
+      return result(waitResult);
     },
   });
 }

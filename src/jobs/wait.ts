@@ -12,6 +12,12 @@ export const PIPELINE_WAIT_DONE_STATES = new Set([
   "cancelled",
 ]);
 
+export const WORKFLOW_WAIT_DONE_STATES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
 export interface JobStatusLike {
   id: string;
   group?: string;
@@ -25,6 +31,14 @@ export interface JobStatusLike {
 export interface PipelineStatusLike {
   id: string;
   group?: string;
+  state: string;
+  error?: string | null;
+}
+
+export interface WorkflowStatusLike {
+  id: string;
+  group?: string;
+  kind?: string;
   state: string;
   error?: string | null;
 }
@@ -168,6 +182,86 @@ export async function waitForJobs<T extends JobStatusLike>(
       lastProgressKey = progressKey;
       lastProgressAt = nowFn();
       options.onProgress(summarizeJobs(jobs, elapsedMs), jobs);
+    }
+
+    const remainingMs = Math.max(0, deadline - nowFn());
+    const delayMs = Math.min(nextPollDelay(attempt, maxPollMs), remainingMs);
+    attempt += 1;
+    if (delayMs > 0) {
+      await sleepFn(delayMs, options.signal);
+    }
+  }
+}
+
+export interface WaitForWorkflowOptions<T extends WorkflowStatusLike = WorkflowStatusLike> {
+  id: string;
+  timeoutSeconds?: number;
+  pollIntervalMs?: number;
+  fetchStatus: (id: string, signal?: AbortSignal) => Promise<T>;
+  onProgress?: (summary: string, workflow: T) => void;
+  signal?: AbortSignal;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
+}
+
+export interface WaitForWorkflowResult<T extends WorkflowStatusLike = WorkflowStatusLike> {
+  completed: boolean;
+  timedOut: boolean;
+  cancelled: boolean;
+  elapsedMs: number;
+  workflow: T | null;
+}
+
+/** Wait for a generic workflow to reach a terminal state (completed/failed/cancelled). */
+export async function waitForWorkflow<T extends WorkflowStatusLike>(
+  options: WaitForWorkflowOptions<T>,
+): Promise<WaitForWorkflowResult<T>> {
+  if (!options.id || typeof options.id !== "string") {
+    throw new Error("workflow id is required");
+  }
+  const timeoutSeconds = options.timeoutSeconds ?? 600;
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 3600) {
+    throw new Error("timeoutSeconds must be between 1 and 3600");
+  }
+
+  const maxPollMs = Math.max(50, options.pollIntervalMs ?? 2000);
+  const sleepFn = options.sleep ?? abortableSleep;
+  const nowFn = options.now ?? Date.now;
+  const startedAt = nowFn();
+  const deadline = startedAt + timeoutSeconds * 1000;
+
+  let latest: T | null = null;
+  let lastState = "";
+  let lastProgressAt = 0;
+  let attempt = 0;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      return { completed: false, timedOut: false, cancelled: true, elapsedMs: Math.max(0, nowFn() - startedAt), workflow: latest };
+    }
+
+    try {
+      latest = await options.fetchStatus(options.id, options.signal);
+    } catch (err) {
+      if (options.signal?.aborted) {
+        return { completed: false, timedOut: false, cancelled: true, elapsedMs: Math.max(0, nowFn() - startedAt), workflow: latest };
+      }
+      throw err;
+    }
+
+    const elapsedMs = Math.max(0, nowFn() - startedAt);
+    if (WORKFLOW_WAIT_DONE_STATES.has(latest.state)) {
+      return { completed: true, timedOut: false, cancelled: false, elapsedMs, workflow: latest };
+    }
+    if (nowFn() >= deadline) {
+      return { completed: false, timedOut: true, cancelled: false, elapsedMs, workflow: latest };
+    }
+
+    if (options.onProgress && (latest.state !== lastState || nowFn() - lastProgressAt >= 10_000)) {
+      lastState = latest.state;
+      lastProgressAt = nowFn();
+      const secs = Math.floor(elapsedMs / 1000);
+      options.onProgress(`Waiting on workflow ${latest.id} (${secs}s): state=${latest.state}`, latest);
     }
 
     const remainingMs = Math.max(0, deadline - nowFn());

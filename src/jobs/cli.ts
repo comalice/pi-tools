@@ -9,6 +9,14 @@ import {
   pipelineStatus,
   type PipelineInput,
 } from "./pipeline.ts";
+import {
+  cancelWorkflow,
+  launchWorkflow,
+  listWorkflows,
+  sendWorkflowEvent,
+  workflowStatus,
+  type WorkflowLaunchInput,
+} from "./workflows.ts";
 
 type Request =
   | { operation: "launch"; input: JobInput }
@@ -19,7 +27,12 @@ type Request =
   | { operation: "pipeline_list"; input?: { group?: string; ownerSession?: string; allSessions?: boolean } }
   | { operation: "pipeline_status"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
   | { operation: "pipeline_approve"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
-  | { operation: "pipeline_cancel"; input: { id: string; ownerSession?: string; allSessions?: boolean } };
+  | { operation: "pipeline_cancel"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
+  | { operation: "workflow_launch"; input: WorkflowLaunchInput }
+  | { operation: "workflow_list"; input?: { group?: string; kind?: string; ownerSession?: string; allSessions?: boolean } }
+  | { operation: "workflow_status"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
+  | { operation: "workflow_cancel"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
+  | { operation: "workflow_send_event"; input: { id: string; type: string; payload?: Record<string, unknown>; ownerSession?: string; allSessions?: boolean } };
 
 async function run(request: Request) {
   switch (request.operation) {
@@ -47,6 +60,23 @@ async function run(request: Request) {
       allSessions: request.input?.allSessions,
     });
     case "pipeline_cancel": return cancelPipeline(request.input?.id, {
+      ownerSession: request.input?.ownerSession,
+      allSessions: request.input?.allSessions,
+    });
+    case "workflow_launch": return launchWorkflow(request.input);
+    case "workflow_list": return listWorkflows(request.input?.group, request.input?.kind, {
+      ownerSession: request.input?.ownerSession,
+      allSessions: request.input?.allSessions,
+    });
+    case "workflow_status": return workflowStatus(request.input?.id, {
+      ownerSession: request.input?.ownerSession,
+      allSessions: request.input?.allSessions,
+    });
+    case "workflow_cancel": return cancelWorkflow(request.input?.id, {
+      ownerSession: request.input?.ownerSession,
+      allSessions: request.input?.allSessions,
+    });
+    case "workflow_send_event": return sendWorkflowEvent(request.input?.id, request.input?.type, request.input?.payload ?? {}, {
       ownerSession: request.input?.ownerSession,
       allSessions: request.input?.allSessions,
     });
