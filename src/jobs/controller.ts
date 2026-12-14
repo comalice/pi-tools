@@ -27,9 +27,10 @@ import {
   moduleForWorkflow,
   persistWorkflow,
   verifyPinnedCharts,
+  WORKFLOW_TERMINAL_STATES,
   type WorkflowRow,
 } from "./workflows.ts";
-import { ChartHashMismatchError, type LoadedChart } from "./workflow-module.ts";
+import { type LoadedChart } from "./workflow-module.ts";
 import { tryDeliverLiveWake } from "./live.ts";
 
 export interface WakeDeliveryRequest {
@@ -339,11 +340,8 @@ export class JobsController {
         try {
           loaded = await moduleForWorkflow(wf);
         } catch (e) {
-          if (e instanceof ChartHashMismatchError) {
-            deadLetterWorkflow(db, wf.id, e.message);
-            continue;
-          }
-          throw e;
+          deadLetterWorkflow(db, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+          continue;
         }
         const snap = JSON.parse(wf.snapshot_json) as Snapshot<unknown>;
         const retryAt = this.computeRetryAt(wf.delivery_attempts || 1);
@@ -353,8 +351,11 @@ export class JobsController {
           retryAt,
         });
         transaction(db, () => {
-          const fresh = db.prepare("SELECT delivery_state FROM workflows WHERE id=?").get(wf.id) as { delivery_state: string } | undefined;
-          if (fresh?.delivery_state !== "delivering") return;
+          // Re-read inside the transaction: skip if delivery moved on, the row
+          // was concurrently updated, or it reached a terminal state.
+          const fresh = db.prepare("SELECT state, delivery_state, updated FROM workflows WHERE id=?").get(wf.id) as { state: string; delivery_state: string; updated: string } | undefined;
+          if (!fresh || fresh.delivery_state !== "delivering" || fresh.updated !== wf.updated) return;
+          if (WORKFLOW_TERMINAL_STATES.includes(fresh.state as (typeof WORKFLOW_TERMINAL_STATES)[number])) return;
           persistWorkflow(db, wf.id, res.snapshot, loaded.module, new Date().toISOString());
         });
         for (const eff of res.effects) {
@@ -436,11 +437,8 @@ export class JobsController {
       try {
         loaded = await moduleForWorkflow(wf0);
       } catch (e) {
-        if (e instanceof ChartHashMismatchError) {
-          deadLetterWorkflow(dbStart, wf0.id, e.message);
-          return;
-        }
-        throw e;
+        deadLetterWorkflow(dbStart, wf0.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        return;
       }
       const module = loaded.module;
       transaction(dbStart, () => {

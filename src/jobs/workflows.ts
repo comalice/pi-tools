@@ -385,6 +385,9 @@ interface EffectContext {
   group: string;
   ownerSession: string | null;
   cwd: string | null;
+  /** True when the workflow row already reached a terminal state: cleanup
+   *  effects (job.stop) still run, spawn effects do not. */
+  terminal: boolean;
 }
 
 const MAX_SPAWN_FEED_DEPTH = 3;
@@ -394,8 +397,24 @@ async function effectContext(dir: string, workflowId: string): Promise<EffectCon
   try {
     ensureWorkflowSchema(db);
     const wf = db.prepare("SELECT * FROM workflows WHERE id=?").get(workflowId) as unknown as WorkflowRow | undefined;
-    if (!wf || TERMINAL.has(wf.state)) return null;
-    return { workflowId: wf.id, group: wf.group_name, ownerSession: wf.owner_session, cwd: wf.cwd };
+    if (!wf) return null;
+    return {
+      workflowId: wf.id,
+      group: wf.group_name,
+      ownerSession: wf.owner_session,
+      cwd: wf.cwd,
+      terminal: TERMINAL.has(wf.state),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function deadLetterById(dir: string, id: string, reason: string): void {
+  const db = openDb(dir);
+  try {
+    ensureWorkflowSchema(db);
+    deadLetterWorkflow(db, id, reason);
   } finally {
     db.close();
   }
@@ -475,64 +494,77 @@ async function runEffects(effects: readonly any[], dir: string, workflowId: stri
   if (!ctx) return;
   for (const eff of effects) {
     if (!eff || typeof eff !== "object") continue;
-    switch (eff.type) {
-      case "job.launch": {
-        checkId(eff.jobId);
-        try {
-          launchJob({
-            id: eff.jobId,
-            group: typeof eff.group === "string" ? eff.group : ctx.group,
-            argv: [...eff.argv],
-            cwd: eff.cwd,
-            ownerSession: eff.ownerSession ?? ctx.ownerSession ?? undefined,
-            workflowId: typeof eff.workflowId === "string" ? eff.workflowId : ctx.workflowId,
-          }, { dir });
-        } catch (e) {
-          await feedSyntheticJobTerminal(ctx, dir, eff.jobId, `child job spawn failed: ${e instanceof Error ? e.message : String(e)}`, depth);
-        }
-        break;
-      }
-      case "job.stop": {
-        try {
-          stopJob(eff.jobId, { dir, allSessions: true });
-        } catch {
-          // Child may still be launching or already terminal; advanceWorkflows retries stop on cancelling workflows.
-        }
-        break;
-      }
-      case "workflow.spawn": {
-        checkId(eff.childWorkflowId);
-        let chartPath = eff.chartPath;
-        if (eff.chartSource !== undefined) chartPath = persistInlineChart(eff.chartSource, dir);
-        if (typeof chartPath !== "string" || !path.isAbsolute(chartPath)) {
-          await feedSyntheticChildTerminal(ctx, dir, eff.childWorkflowId, "workflow.spawn requires an absolute chartPath or a chartSource string", depth);
-          break;
-        }
-        try {
-          await launchWorkflow({
-            id: eff.childWorkflowId,
-            group: typeof eff.group === "string" ? eff.group : ctx.group,
-            cwd: typeof eff.cwd === "string" ? eff.cwd : (ctx.cwd ?? process.cwd()),
-            chart: chartPath,
-            input: (eff.input ?? {}) as Record<string, unknown>,
-            ownerSession: ctx.ownerSession ?? undefined,
-          }, { dir });
-        } catch (e) {
-          await feedSyntheticChildTerminal(ctx, dir, eff.childWorkflowId, `child workflow spawn failed: ${e instanceof Error ? e.message : String(e)}`, depth);
-        }
-        break;
-      }
-      case "wake.deliver":
-        // The delivery loop owns wake delivery; effects seen here (e.g. from a
-        // cancel step) are picked up when the row reaches delivery_state=pending.
-        break;
-      case "notify.dead_letter":
-        // Notifications are sent by the controller's delivery loop; CLI-driven
-        // steps cannot notify and leave this to the daemon.
-        break;
-      default:
-        throw new Error(`unknown workflow effect type: ${String(eff.type)}`);
+    // A terminal row only honors cleanup effects: spawning more work after
+    // completion/failure/cancellation would resurrect it.
+    if (ctx.terminal && (eff.type === "job.launch" || eff.type === "workflow.spawn")) continue;
+    try {
+      await runOneEffect(eff, ctx, dir, workflowId, depth);
+    } catch (e) {
+      // One malformed effect must not abort the rest of the batch; a chart
+      // that emits an effect the engine cannot interpret dead-letters itself.
+      deadLetterById(dir, workflowId, `effect execution failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+}
+
+async function runOneEffect(eff: any, ctx: EffectContext, dir: string, workflowId: string, depth: number): Promise<void> {
+  switch (eff.type) {
+    case "job.launch": {
+      checkId(eff.jobId);
+      try {
+        launchJob({
+          id: eff.jobId,
+          group: typeof eff.group === "string" ? eff.group : ctx.group,
+          argv: [...eff.argv],
+          cwd: eff.cwd,
+          ownerSession: eff.ownerSession ?? ctx.ownerSession ?? undefined,
+          workflowId: typeof eff.workflowId === "string" ? eff.workflowId : ctx.workflowId,
+        }, { dir });
+      } catch (e) {
+        await feedSyntheticJobTerminal(ctx, dir, eff.jobId, `child job spawn failed: ${e instanceof Error ? e.message : String(e)}`, depth);
+      }
+      break;
+    }
+    case "job.stop": {
+      try {
+        stopJob(eff.jobId, { dir, allSessions: true });
+      } catch {
+        // Child may still be launching or already terminal; advanceWorkflows retries stop on cancelling workflows.
+      }
+      break;
+    }
+    case "workflow.spawn": {
+      checkId(eff.childWorkflowId);
+      let chartPath = eff.chartPath;
+      if (eff.chartSource !== undefined) chartPath = persistInlineChart(eff.chartSource, dir);
+      if (typeof chartPath !== "string" || !path.isAbsolute(chartPath)) {
+        await feedSyntheticChildTerminal(ctx, dir, eff.childWorkflowId, "workflow.spawn requires an absolute chartPath or a chartSource string", depth);
+        break;
+      }
+      try {
+        await launchWorkflow({
+          id: eff.childWorkflowId,
+          group: typeof eff.group === "string" ? eff.group : ctx.group,
+          cwd: typeof eff.cwd === "string" ? eff.cwd : (ctx.cwd ?? process.cwd()),
+          chart: chartPath,
+          input: (eff.input ?? {}) as Record<string, unknown>,
+          ownerSession: ctx.ownerSession ?? undefined,
+        }, { dir });
+      } catch (e) {
+        await feedSyntheticChildTerminal(ctx, dir, eff.childWorkflowId, `child workflow spawn failed: ${e instanceof Error ? e.message : String(e)}`, depth);
+      }
+      break;
+    }
+    case "wake.deliver":
+      // The delivery loop owns wake delivery; effects seen here (e.g. from a
+      // cancel step) are picked up when the row reaches delivery_state=pending.
+      break;
+    case "notify.dead_letter":
+      // Notifications are sent by the controller's delivery loop; CLI-driven
+      // steps cannot notify and leave this to the daemon.
+      break;
+    default:
+      throw new Error(`unknown workflow effect type: ${String(eff.type)}`);
   }
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -591,16 +623,20 @@ export async function advanceWorkflows(dir: string): Promise<void> {
       `SELECT * FROM workflows WHERE chart_path IS NOT NULL AND state NOT IN ('completed','failed','cancelled') ORDER BY created,id`,
     ).all() as unknown as WorkflowRow[];
 
+    // Workflows whose effects were queued this tick: their new activeJobId has
+    // no job row yet because runEffects executes after the loop. Reconciliation
+    // must skip them or it would feed a spurious synthetic failure.
+    const touched = new Set<string>();
+
     for (const wf of active) {
       let loaded: LoadedChart;
       try {
         loaded = await moduleForWorkflow(wf);
       } catch (e) {
-        if (e instanceof ChartHashMismatchError) {
-          deadLetterWorkflow(db, wf.id, e.message);
-          continue;
-        }
-        throw e;
+        // Any load failure (hash drift, unreadable source, broken chart module)
+        // dead-letters this row only; one bad chart must not stall the others.
+        deadLetterWorkflow(db, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        continue;
       }
 
       // Retry stops for children whose previous stop did not take (e.g. the
@@ -617,7 +653,7 @@ export async function advanceWorkflows(dir: string): Promise<void> {
       ).all(wf.id) as unknown as JobRow[];
       for (const j of jobs) {
         const effects = await feedJobTerminal(db, loaded, wf, j);
-        if (effects && effects.length > 0) pending.push({ effects, workflowId: wf.id });
+        if (effects && effects.length > 0) { touched.add(wf.id); pending.push({ effects, workflowId: wf.id }); }
       }
 
       const children = db.prepare(
@@ -625,7 +661,26 @@ export async function advanceWorkflows(dir: string): Promise<void> {
       ).all(wf.id) as unknown as WorkflowRow[];
       for (const c of children) {
         const effects = await feedChildTerminal(db, loaded, wf, c);
-        if (effects && effects.length > 0) pending.push({ effects, workflowId: wf.id });
+        if (effects && effects.length > 0) { touched.add(wf.id); pending.push({ effects, workflowId: wf.id }); }
+      }
+
+      // Reconciliation: a snapshot that names an active job with no matching job
+      // row means the job.launch effect was lost (e.g. controller crash between
+      // commit and effect execution). Feed a synthetic failure so the chart's
+      // own retry/terminal logic can recover instead of the row sticking forever.
+      const ctx = snapContext(JSON.parse(wf.snapshot_json) as Snapshot<unknown>);
+      const activeJobId = typeof ctx.activeJobId === "string" ? ctx.activeJobId : null;
+      if (activeJobId && !touched.has(wf.id)) {
+        const jobRow = db.prepare("SELECT id FROM jobs WHERE id=?").get(activeJobId);
+        if (!jobRow) {
+          await feedSyntheticJobTerminal(
+            { workflowId: wf.id, group: wf.group_name, ownerSession: wf.owner_session, cwd: wf.cwd, terminal: false },
+            dir,
+            activeJobId,
+            "active child job missing (never launched or lost)",
+            0,
+          );
+        }
       }
     }
   } finally {
@@ -648,7 +703,15 @@ export async function cancelWorkflow(id: string, options: Options = {}): Promise
     const r0 = getWorkflowRow(db, id);
     checkOwner(r0, options);
     if (!TERMINAL.has(r0.state)) {
-      const loaded = await moduleForWorkflow(r0);
+      let loaded: LoadedChart;
+      try {
+        loaded = await moduleForWorkflow(r0);
+      } catch (e) {
+        // Pinned source drifted or vanished: dead-letter instead of cancelling
+        // against a graph the pin does not describe.
+        deadLetterWorkflow(db, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        return workflowStatus(id, options);
+      }
       transaction(db, () => {
         const r = getWorkflowRow(db, id);
         if (TERMINAL.has(r.state)) return;
@@ -713,7 +776,13 @@ export async function sendWorkflowEvent(id: string, type: string, payload: Recor
     ensureWorkflowSchema(db);
     const r = getWorkflowRow(db, id);
     checkOwner(r, options);
-    const loaded = await moduleForWorkflow(r);
+    let loaded: LoadedChart;
+    try {
+      loaded = await moduleForWorkflow(r);
+    } catch (e) {
+      deadLetterWorkflow(db, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+      throw e;
+    }
     const contract = loaded.module.eventTypes.find((c) => c.type === type);
     if (!contract) {
       throw new Error(`event type "${type}" is not declared in the chart's eventTypes contract (${loaded.sourcePath})`);
@@ -726,7 +795,9 @@ export async function sendWorkflowEvent(id: string, type: string, payload: Recor
       const fresh = getWorkflowRow(db, id);
       if (TERMINAL.has(fresh.state)) throw new Error(`workflow ${id} is already in state "${fresh.state}"`);
       const snap = JSON.parse(fresh.snapshot_json) as Snapshot<unknown>;
-      const res = step(loaded.module.chart, snap, { type, ...payload });
+      // type is applied last: a payload key named "type" can never overwrite
+      // the validated outer event type.
+      const res = step(loaded.module.chart, snap, { ...(payload as Record<string, unknown>), type });
       if (!res.changed) {
         throw new Error(`event "${type}" is not handled in state "${loaded.module.stateFromSnapshot(snap)}"`);
       }
