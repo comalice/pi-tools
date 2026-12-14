@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { initialSnapshot, matches, step, type Chart, type DoneEvent, type Snapshot } from "../statechart/core.ts";
 import type { DeliveryState, ExecutionOutcome, WakeTarget } from "./chart.ts";
+import type { JobTerminalInfo, WorkflowEventTypeContract } from "./workflow-module.ts";
 
 export type PipelineStageName = "diagnose" | "implement" | "review";
 export type PipelineState =
@@ -48,8 +50,10 @@ export interface PipelineContext {
 }
 
 export type PipelineEvent =
-  | { type: "job.terminal"; jobId: string; status: ExecutionOutcome; exitCode: number | null; log: string; error: string | null; finished: string; nextJobId: string }
-  | { type: "approve"; nextJobId: string }
+  // nextJobId is optional: the generic engine feeds job.terminal without it,
+  // and the chart mints its own child ids (ADR 0001: charts generate ids).
+  | { type: "job.terminal"; jobId: string; status: ExecutionOutcome; exitCode: number | null; log: string; error: string | null; finished: string; nextJobId?: string }
+  | { type: "approve"; nextJobId?: string }
   | { type: "cancel"; finished: string }
   | { type: "delivery.begin"; now: string }
   | { type: "delivery.ack" }
@@ -57,10 +61,16 @@ export type PipelineEvent =
   | DoneEvent;
 
 export type PipelineEffect =
-  | { type: "job.spawn"; workflowId: string; stage: PipelineStageName; jobId: string; group: string; argv: readonly string[]; cwd: string; ownerSession: string | null }
+  | { type: "job.launch"; workflowId: string; stage: PipelineStageName; jobId: string; group: string; argv: readonly string[]; cwd: string; ownerSession: string | null }
   | { type: "job.stop"; workflowId: string; jobId: string }
   | { type: "wake.deliver"; workflowId: string; attempt: number; wake: WakeTarget; state: "completed" | "failed" | "cancelled" }
   | { type: "notify.dead_letter"; workflowId: string; group: string; state: "completed" | "failed" | "cancelled"; error: string | null };
+
+/** Mint the child job id for a transition: honor an explicit event id (legacy callers), else generate one. */
+function mintNextJobId(e: PipelineEvent): string {
+  const explicit = (e as { nextJobId?: string }).nextJobId;
+  return explicit ?? randomUUID();
+}
 
 export function bindArgv(argv: readonly string[], stages: PipelineContext["stages"]): string[] {
   const vars: Record<string, string> = {
@@ -79,7 +89,7 @@ export function bindArgv(argv: readonly string[], stages: PipelineContext["stage
 function spawnEffect(ctx: PipelineContext, stage: PipelineStageName, jobId: string): PipelineEffect {
   const spec = ctx.specs[stage];
   return {
-    type: "job.spawn",
+    type: "job.launch",
     workflowId: ctx.workflowId,
     stage,
     jobId,
@@ -151,13 +161,13 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                         if (e.type !== "job.terminal") return c;
                         return {
                           ...c,
-                          activeJobId: e.nextJobId,
+                          activeJobId: mintNextJobId(e),
                           activeStage: "implement",
                           stageAttempts: 1,
                           stages: recordStage(c, "diagnose", e),
                         };
                       },
-                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "implement", e.nextJobId) : null)],
+                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "implement", c.activeJobId!) : null)],
                     },
                     {
                       guard: (c, e) => isMatchingJob(c, e) && e.status !== "succeeded" && c.stageAttempts <= c.maxStageRetries,
@@ -165,12 +175,12 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                         if (e.type !== "job.terminal") return c;
                         return {
                           ...c,
-                          activeJobId: e.nextJobId,
+                          activeJobId: mintNextJobId(e),
                           stageAttempts: c.stageAttempts + 1,
                           stages: recordStage(c, "diagnose", e),
                         };
                       },
-                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "diagnose", e.nextJobId) : null)],
+                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "diagnose", c.activeJobId!) : null)],
                     },
                     {
                       target: "stage_failed",
@@ -199,12 +209,12 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                       if (e.type !== "approve") return c;
                       return {
                         ...c,
-                        activeJobId: e.nextJobId,
+                        activeJobId: mintNextJobId(e),
                         activeStage: "implement",
                         stageAttempts: 1,
                       };
                     },
-                    effects: [(c, e) => (e.type === "approve" ? spawnEffect(c, "implement", e.nextJobId) : null)],
+                    effects: [(c, e) => (e.type === "approve" ? spawnEffect(c, "implement", c.activeJobId!) : null)],
                   },
                   cancel: {
                     target: "stage_cancelled",
@@ -228,13 +238,13 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                         if (e.type !== "job.terminal") return c;
                         return {
                           ...c,
-                          activeJobId: e.nextJobId,
+                          activeJobId: mintNextJobId(e),
                           activeStage: "review",
                           stageAttempts: 1,
                           stages: recordStage(c, "implement", e),
                         };
                       },
-                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "review", e.nextJobId) : null)],
+                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "review", c.activeJobId!) : null)],
                     },
                     {
                       guard: (c, e) => isMatchingJob(c, e) && e.status !== "succeeded" && c.stageAttempts <= c.maxStageRetries,
@@ -242,12 +252,12 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                         if (e.type !== "job.terminal") return c;
                         return {
                           ...c,
-                          activeJobId: e.nextJobId,
+                          activeJobId: mintNextJobId(e),
                           stageAttempts: c.stageAttempts + 1,
                           stages: recordStage(c, "implement", e),
                         };
                       },
-                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "implement", e.nextJobId) : null)],
+                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "implement", c.activeJobId!) : null)],
                     },
                     {
                       target: "stage_failed",
@@ -292,12 +302,12 @@ export const pipelineChart: Chart<PipelineContext, PipelineEvent, PipelineEffect
                         if (e.type !== "job.terminal") return c;
                         return {
                           ...c,
-                          activeJobId: e.nextJobId,
+                          activeJobId: mintNextJobId(e),
                           stageAttempts: c.stageAttempts + 1,
                           stages: recordStage(c, "review", e),
                         };
                       },
-                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "review", e.nextJobId) : null)],
+                      effects: [(c, e) => (e.type === "job.terminal" ? spawnEffect(c, "review", c.activeJobId!) : null)],
                     },
                     {
                       target: "stage_failed",
@@ -496,3 +506,80 @@ export function pipelineDeliveryFromSnapshot(snapshot: Snapshot<PipelineContext>
 export function stepPipeline(snapshot: Snapshot<PipelineContext>, event: PipelineEvent) {
   return step(pipelineChart, snapshot, event);
 }
+
+/* ---- Chart module contract (ADR 0001) ---- */
+
+export const eventTypes: readonly WorkflowEventTypeContract[] = [
+  {
+    type: "approve",
+    description: "Approve the gated pipeline to proceed from awaiting_approval into implement.",
+    payload: { type: "object", additionalProperties: false },
+  },
+  {
+    type: "cancel",
+    description: "Cancel the pipeline and stop its active child job.",
+    payload: { type: "object", additionalProperties: false, properties: { finished: { type: "string" } } },
+  },
+];
+
+/** Module-contract entry point: build the initial snapshot from engine-injected input. */
+export function createSnapshot(input: {
+  workflowId: string;
+  group: string;
+  ownerSession?: string | null;
+  requireApproval?: boolean;
+  maxStageRetries?: number;
+  specs: Readonly<Record<PipelineStageName, StageSpec>>;
+  firstJobId?: string;
+  wake?: { session?: string; prompt: string; model?: string; maxRetries?: number } | null;
+  cwd?: string;
+}): { snapshot: Snapshot<PipelineContext>; effects: readonly PipelineEffect[] } {
+  const wake: WakeTarget | null = input.wake
+    ? {
+        session: input.wake.session ?? "",
+        prompt: input.wake.prompt,
+        cwd: input.cwd ?? "",
+        ...(input.wake.model ? { model: input.wake.model } : {}),
+      }
+    : null;
+  const { snapshot, initialEffect } = createPipelineSnapshot({
+    workflowId: input.workflowId,
+    group: input.group,
+    ownerSession: input.ownerSession ?? null,
+    requireApproval: !!input.requireApproval,
+    maxStageRetries: input.maxStageRetries ?? 0,
+    specs: input.specs,
+    firstJobId: input.firstJobId ?? randomUUID(),
+    wake,
+    maxRetries: input.wake?.maxRetries ?? 5,
+  });
+  return { snapshot, effects: [initialEffect] };
+}
+
+export function isTerminal(snapshot: Snapshot<PipelineContext>): boolean {
+  const state = pipelineStateFromSnapshot(snapshot);
+  return state === "completed" || state === "failed" || state === "cancelled";
+}
+
+export function stateFromSnapshot(snapshot: Snapshot<PipelineContext>): string {
+  return pipelineStateFromSnapshot(snapshot);
+}
+
+export function deliveryFromSnapshot(snapshot: Snapshot<PipelineContext>): DeliveryState {
+  return pipelineDeliveryFromSnapshot(snapshot);
+}
+
+export function eventForJobTerminal(job: JobTerminalInfo): PipelineEvent | null {
+  return {
+    type: "job.terminal",
+    jobId: job.jobId,
+    status: job.status,
+    exitCode: job.exitCode,
+    log: job.log,
+    error: job.error,
+    finished: job.finished,
+  };
+}
+
+/** Module-contract alias: the generic loader looks for `chart`. */
+export const chart = pipelineChart;

@@ -21,7 +21,7 @@ type Request =
   | { operation: "pipeline_approve"; input: { id: string; ownerSession?: string; allSessions?: boolean } }
   | { operation: "pipeline_cancel"; input: { id: string; ownerSession?: string; allSessions?: boolean } };
 
-function run(request: Request) {
+async function run(request: Request) {
   switch (request.operation) {
     case "launch": return launchJob(request.input);
     case "list": return listJobs(request.input?.group, {
@@ -62,7 +62,7 @@ if (!resultPath) {
 
 try {
   const request = JSON.parse(readFileSync(0, "utf8")) as Request;
-  writeFileSync(resultPath, JSON.stringify(run(request)), { mode: 0o600 });
+  writeFileSync(resultPath, JSON.stringify(await run(request)), { mode: 0o600 });
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

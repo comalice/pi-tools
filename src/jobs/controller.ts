@@ -13,6 +13,7 @@ import {
   transaction,
   type Row,
 } from "./core.ts";
+import { step, type Snapshot } from "../statechart/core.ts";
 import {
   deliveryStateFromSnapshot,
   stepJob,
@@ -21,14 +22,14 @@ import {
 } from "./chart.ts";
 import {
   advanceWorkflows,
+  deadLetterWorkflow,
   ensureWorkflowSchema,
-  parseWorkflowSnapshot,
+  moduleForWorkflow,
+  persistWorkflow,
+  verifyPinnedCharts,
   type WorkflowRow,
-} from "./pipeline.ts";
-import {
-  pipelineDeliveryFromSnapshot,
-  stepPipeline,
-} from "./pipeline-chart.ts";
+} from "./workflows.ts";
+import { ChartHashMismatchError, type LoadedChart } from "./workflow-module.ts";
 import { tryDeliverLiveWake } from "./live.ts";
 
 export interface WakeDeliveryRequest {
@@ -77,7 +78,7 @@ export function buildWakePrompt(req: WakeDeliveryRequest, opts?: { live?: boolea
     req.signal ? `signal=${req.signal}` : null,
     req.error ? `error=${req.error}` : null,
     opts?.live && req.wake.model ? `note=requested model ${req.wake.model} (delivered live to active session)` : null,
-    `log=${req.log}`,
+    req.log ? `log=${req.log}` : null,
   ].filter(Boolean).join(" | ");
   return `${details}\n\n${req.wake.prompt}`;
 }
@@ -184,6 +185,9 @@ export class JobsController {
     if (this.running) return;
     this.running = true;
 
+    // Dead-letter workflows whose pinned chart source changed or vanished while
+    // this controller was down (ADR 0001: hash pinning across restarts).
+    verifyPinnedCharts(this.dir);
     // Ensure DB & migrations exist and recover any mid-delivery jobs from a prior crash.
     await this.recoverInFlightDeliveries();
 
@@ -331,26 +335,27 @@ export class JobsController {
 
       const stuckWfs = db.prepare("SELECT * FROM workflows WHERE delivery_state='delivering'").all() as unknown as WorkflowRow[];
       for (const wf of stuckWfs) {
-        const snap = parseWorkflowSnapshot(wf);
+        let loaded: LoadedChart;
+        try {
+          loaded = await moduleForWorkflow(wf);
+        } catch (e) {
+          if (e instanceof ChartHashMismatchError) {
+            deadLetterWorkflow(db, wf.id, e.message);
+            continue;
+          }
+          throw e;
+        }
+        const snap = JSON.parse(wf.snapshot_json) as Snapshot<unknown>;
         const retryAt = this.computeRetryAt(wf.delivery_attempts || 1);
-        const res = stepPipeline(snap, {
+        const res = step(loaded.module.chart, snap, {
           type: "delivery.fail",
           error: "controller restarted during delivery",
           retryAt,
         });
-        const nextState = pipelineDeliveryFromSnapshot(res.snapshot);
         transaction(db, () => {
-          db.prepare(
-            "UPDATE workflows SET snapshot_json=?, updated=?, delivery_state=?, delivery_next_at=?, delivery_error=?, delivery_notified=? WHERE id=? AND delivery_state='delivering'",
-          ).run(
-            JSON.stringify(res.snapshot),
-            new Date().toISOString(),
-            nextState,
-            res.snapshot.context.nextDeliveryAt,
-            res.snapshot.context.lastDeliveryError,
-            res.snapshot.context.notified ? 1 : 0,
-            wf.id,
-          );
+          const fresh = db.prepare("SELECT delivery_state FROM workflows WHERE id=?").get(wf.id) as { delivery_state: string } | undefined;
+          if (fresh?.delivery_state !== "delivering") return;
+          persistWorkflow(db, wf.id, res.snapshot, loaded.module, new Date().toISOString());
         });
         for (const eff of res.effects) {
           if (eff.type === "notify.dead_letter") {
@@ -390,8 +395,8 @@ export class JobsController {
       db.close();
     }
 
-    // 2. Advance Layer 2 workflows whose active child job reached a terminal state.
-    advanceWorkflows(this.dir);
+    // 2. Advance Layer 2 workflows whose child jobs/workflows reached a terminal state.
+    await advanceWorkflows(this.dir);
 
     const dbDue = openDb(this.dir);
     try {
@@ -423,39 +428,47 @@ export class JobsController {
     const nowIso = new Date().toISOString();
 
     const dbStart = openDb(this.dir);
+    let loaded: LoadedChart | null = null;
     try {
       ensureWorkflowSchema(dbStart);
+      const wf0 = dbStart.prepare("SELECT * FROM workflows WHERE id=?").get(workflowId) as unknown as WorkflowRow | undefined;
+      if (!wf0 || wf0.delivery_state !== "pending") return;
+      try {
+        loaded = await moduleForWorkflow(wf0);
+      } catch (e) {
+        if (e instanceof ChartHashMismatchError) {
+          deadLetterWorkflow(dbStart, wf0.id, e.message);
+          return;
+        }
+        throw e;
+      }
+      const module = loaded.module;
       transaction(dbStart, () => {
         const wf = dbStart.prepare("SELECT * FROM workflows WHERE id=?").get(workflowId) as unknown as WorkflowRow | undefined;
         if (!wf || wf.delivery_state !== "pending") return;
-        const snap = parseWorkflowSnapshot(wf);
-        const res = stepPipeline(snap, { type: "delivery.begin", now: nowIso });
+        const snap = JSON.parse(wf.snapshot_json) as Snapshot<unknown>;
+        const res = step(module.chart, snap, { type: "delivery.begin", now: nowIso });
         if (!res.changed) return;
-        const nextState = pipelineDeliveryFromSnapshot(res.snapshot);
-        dbStart.prepare(
-          "UPDATE workflows SET snapshot_json=?, updated=?, delivery_state=?, delivery_attempts=?, delivery_next_at=? WHERE id=? AND delivery_state='pending'",
-        ).run(
-          JSON.stringify(res.snapshot),
-          nowIso,
-          nextState,
-          res.snapshot.context.deliveryAttempts,
-          res.snapshot.context.nextDeliveryAt,
-          workflowId,
-        );
+        persistWorkflow(dbStart, wf.id, res.snapshot, module, nowIso);
         for (const eff of res.effects) {
           if (eff.type === "wake.deliver") {
-            const stages = res.snapshot.context.stages;
-            const lastLog = stages.review?.log ?? stages.implement?.log ?? stages.diagnose?.log ?? "";
+            const w = (eff.wake ?? {}) as { session?: string; prompt?: string; cwd?: string; model?: string };
+            const session = w.session ?? wf.owner_session ?? null;
             wakeReq = {
               jobId: wf.id,
               group: wf.group_name,
               attempt: eff.attempt,
               outcome: eff.state === "completed" ? "succeeded" : eff.state,
-              wake: eff.wake,
-              log: lastLog,
+              wake: {
+                session: session ?? "",
+                prompt: w.prompt ?? "",
+                cwd: w.cwd ?? wf.cwd ?? process.cwd(),
+                ...(w.model ? { model: w.model } : {}),
+              },
+              log: "",
               exitCode: null,
               signal: null,
-              error: res.snapshot.context.error,
+              error: (snap.context as Record<string, unknown>).error ?? null,
             };
           }
         }
@@ -467,20 +480,28 @@ export class JobsController {
     if (!wakeReq) return;
     const req: WakeDeliveryRequest = wakeReq;
     let outcome: WakeDeliveryResult;
-    try {
-      outcome = await this.deliverWake(req);
-    } catch (e) {
-      outcome = { ok: false, error: e instanceof Error ? e.message : String(e) };
+    if (!req.wake.session) {
+      // No session to wake: run the normal fail/backoff/dead-letter path.
+      outcome = { ok: false, error: "no wake session" };
+    } else {
+      try {
+        outcome = await this.deliverWake(req);
+      } catch (e) {
+        outcome = { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
     }
 
     const notices: DeadLetterNotice[] = [];
     const dbFinish = openDb(this.dir);
     try {
       ensureWorkflowSchema(dbFinish);
+      const wf0 = dbFinish.prepare("SELECT * FROM workflows WHERE id=?").get(workflowId) as unknown as WorkflowRow | undefined;
+      if (!wf0 || wf0.delivery_state !== "delivering") return;
+      const module = (await moduleForWorkflow(wf0)).module;
       transaction(dbFinish, () => {
         const wf = dbFinish.prepare("SELECT * FROM workflows WHERE id=?").get(workflowId) as unknown as WorkflowRow | undefined;
         if (!wf || wf.delivery_state !== "delivering") return;
-        const snap = parseWorkflowSnapshot(wf);
+        const snap = JSON.parse(wf.snapshot_json) as Snapshot<unknown>;
         const evt = outcome.ok
           ? ({ type: "delivery.ack" } as const)
           : ({
@@ -488,19 +509,8 @@ export class JobsController {
               error: outcome.error,
               retryAt: this.computeRetryAt(wf.delivery_attempts),
             } as const);
-        const res = stepPipeline(snap, evt);
-        const nextState = pipelineDeliveryFromSnapshot(res.snapshot);
-        dbFinish.prepare(
-          "UPDATE workflows SET snapshot_json=?, updated=?, delivery_state=?, delivery_next_at=?, delivery_error=?, delivery_notified=? WHERE id=? AND delivery_state='delivering'",
-        ).run(
-          JSON.stringify(res.snapshot),
-          new Date().toISOString(),
-          nextState,
-          res.snapshot.context.nextDeliveryAt,
-          res.snapshot.context.lastDeliveryError,
-          res.snapshot.context.notified ? 1 : 0,
-          workflowId,
-        );
+        const res = step(module.chart, snap, evt);
+        persistWorkflow(dbFinish, wf.id, res.snapshot, module, new Date().toISOString());
         for (const eff of res.effects) {
           if (eff.type === "notify.dead_letter") {
             notices.push({

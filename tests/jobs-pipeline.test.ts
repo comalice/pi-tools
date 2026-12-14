@@ -13,7 +13,7 @@ import {
   listPipelines,
   pipelineStatus,
 } from "../src/jobs/pipeline.ts";
-import { createPipelineSnapshot, stepPipeline } from "../src/jobs/pipeline-chart.ts";
+import { createPipelineSnapshot, stepPipeline } from "../src/jobs/pipeline.chart.ts";
 
 let available = false;
 try { execFileSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }); available = true; } catch {}
@@ -56,7 +56,7 @@ test("auto pipeline runs diagnose -> implement -> review with log bindings and d
 
   const wfId = randomUUID();
   const reviewReport = path.join(dir, "review-summary.txt");
-  launchPipeline({
+  await launchPipeline({
     id: wfId,
     group: "pipe-auto",
     cwd: dir,
@@ -102,7 +102,7 @@ test("approval-gated pipeline pauses after diagnose, enforces session ownership,
   controllers.push(ctrl);
 
   const wfId = randomUUID();
-  launchPipeline({
+  await launchPipeline({
     id: wfId,
     group: "pipe-gate",
     cwd: dir,
@@ -120,10 +120,10 @@ test("approval-gated pipeline pauses after diagnose, enforces session ownership,
 
   // Session scoping check
   assert.equal(listPipelines(undefined, { dir, ownerSession: "sess-other" }).length, 0);
-  assert.throws(() => approvePipeline(wfId, { dir, ownerSession: "sess-other" }), /owned by session sess-owner/);
+  await assert.rejects(() => approvePipeline(wfId, { dir, ownerSession: "sess-other" }), /owned by session sess-owner/);
 
   // Owner approves -> advances through implement -> review -> completed
-  approvePipeline(wfId, { dir, ownerSession: "sess-owner" });
+  await approvePipeline(wfId, { dir, ownerSession: "sess-owner" });
   const done = await until(() => pipelineStatus(wfId, options), (p) => p.state === "completed");
   assert.equal(done.stages.implement?.status, "succeeded");
   assert.equal(done.stages.review?.status, "succeeded");
@@ -142,7 +142,7 @@ test("stage retries within maxStageRetries recover transient worker failure", { 
 
   const wfId = randomUUID();
   const flag = path.join(dir, "attempt-flag");
-  launchPipeline({
+  await launchPipeline({
     id: wfId,
     group: "pipe-retry",
     cwd: dir,
@@ -175,7 +175,7 @@ test("cancelling a running pipeline stops its active child and delivers cancelle
   controllers.push(ctrl);
 
   const wfId = randomUUID();
-  launchPipeline({
+  await launchPipeline({
     id: wfId,
     group: "pipe-cancel",
     cwd: dir,
@@ -187,7 +187,7 @@ test("cancelling a running pipeline stops its active child and delivers cancelle
   }, options);
 
   await until(() => pipelineStatus(wfId, options), (p) => p.state === "diagnosing" && p.activeJobId !== null);
-  const cancelled = cancelPipeline(wfId, { dir, ownerSession: "sess-cancel" });
+  const cancelled = await cancelPipeline(wfId, { dir, ownerSession: "sess-cancel" });
   assert.equal(cancelled.state, "cancelled");
   assert.equal(cancelled.activeJobId, null);
 
@@ -231,7 +231,7 @@ test("cancelling during reviewing reports cancelled (never completed) even if re
 test("pipelineStatus enforces session scoping and launchPipeline rejects id conflicts & bad wake fields", { skip: !available }, async () => {
   const { dir } = setup();
   const wfId = randomUUID();
-  launchPipeline({
+  await launchPipeline({
     id: wfId,
     group: "scope-test",
     cwd: dir,
@@ -244,7 +244,7 @@ test("pipelineStatus enforces session scoping and launchPipeline rejects id conf
   assert.throws(() => pipelineStatus(wfId, { dir, ownerSession: "sess-other" }), /owned by session sess-owner/);
   assert.equal(pipelineStatus(wfId, { dir, ownerSession: "sess-other", allSessions: true }).id, wfId);
 
-  assert.throws(() => launchPipeline({
+  await assert.rejects(() => launchPipeline({
     id: wfId,
     group: "scope-test",
     cwd: dir,
@@ -254,7 +254,7 @@ test("pipelineStatus enforces session scoping and launchPipeline rejects id conf
     review: ["/bin/true"],
   }, { dir }), /conflict/);
 
-  assert.throws(() => launchPipeline({
+  await assert.rejects(() => launchPipeline({
     id: randomUUID(),
     group: "scope-test",
     cwd: dir,

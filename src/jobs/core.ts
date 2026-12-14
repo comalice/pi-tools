@@ -24,6 +24,8 @@ export interface JobInput {
   cwd: string;
   ownerSession?: string;
   wake?: WakeInput;
+  /** Workflow this job belongs to, set by the generic workflow engine. */
+  workflowId?: string | null;
 }
 
 export interface Options {
@@ -65,6 +67,7 @@ export interface Job {
 export type Row = {
   id: string;
   group_name: string;
+  workflow_id: string | null;
   argv: string;
   cwd: string;
   token: string;
@@ -117,7 +120,7 @@ export function validateWake(wake: WakeInput | undefined) {
 }
 
 function validate(input: JobInput) {
-  const allowed = new Set(["id", "group", "argv", "cwd", "ownerSession", "wake"]);
+  const allowed = new Set(["id", "group", "argv", "cwd", "ownerSession", "wake", "workflowId"]);
   if (!input || typeof input !== "object" || Object.keys(input).some(key => !allowed.has(key))) {
     throw new Error("unsupported job input field");
   }
@@ -126,6 +129,7 @@ function validate(input: JobInput) {
   if (!path.isAbsolute(input.argv[0])) throw new Error("argv executable must be absolute");
   if (typeof input.cwd !== "string" || !path.isAbsolute(input.cwd) || !statSync(input.cwd).isDirectory()) throw new Error("cwd must be an absolute existing directory");
   if (input.ownerSession !== undefined) checkSession(input.ownerSession, "ownerSession");
+  if (input.workflowId !== undefined && input.workflowId !== null) checkId(input.workflowId);
   validateWake(input.wake);
 }
 
@@ -171,7 +175,7 @@ export function openDb(dir: string) {
   chmodSync(path.join(dir, "jobs.sqlite"), 0o600);
   try {
     db.exec(`PRAGMA busy_timeout=15000; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS jobs (
-      id TEXT PRIMARY KEY, group_name TEXT NOT NULL, argv TEXT NOT NULL, cwd TEXT NOT NULL, token TEXT NOT NULL,
+      id TEXT PRIMARY KEY, group_name TEXT NOT NULL, workflow_id TEXT, argv TEXT NOT NULL, cwd TEXT NOT NULL, token TEXT NOT NULL,
       state TEXT NOT NULL, exit_code INTEGER, signal TEXT, created TEXT NOT NULL, finished TEXT,
       log TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, error TEXT
     );
@@ -195,6 +199,7 @@ export function openDb(dir: string) {
         db.exec("ALTER TABLE jobs ADD COLUMN execution_claimed INTEGER NOT NULL DEFAULT 1");
       }
       if (!has("unit_generation")) db.exec("ALTER TABLE jobs ADD COLUMN unit_generation INTEGER NOT NULL DEFAULT 0");
+      if (!has("workflow_id")) db.exec("ALTER TABLE jobs ADD COLUMN workflow_id TEXT");
       if (!has("cgroup_path")) db.exec("ALTER TABLE jobs ADD COLUMN cgroup_path TEXT");
       if (!has("owner_session")) db.exec("ALTER TABLE jobs ADD COLUMN owner_session TEXT");
       if (!has("wake_json")) db.exec("ALTER TABLE jobs ADD COLUMN wake_json TEXT");
@@ -332,6 +337,7 @@ export function launchJob(input: JobInput, options: Options = {}): Job {
           existing.group_name !== input.group ||
           existing.cwd !== input.cwd ||
           existing.argv !== JSON.stringify(input.argv) ||
+          existing.workflow_id !== (input.workflowId ?? null) ||
           (existing.wake_json ?? null) !== wakeJson
         ) throw new Error("job id conflict");
         return false;
@@ -345,11 +351,12 @@ export function launchJob(input: JobInput, options: Options = {}): Job {
       });
       const startedSnap = stepJob(snap, { type: "unit.started" }).snapshot;
       db.prepare(`INSERT INTO jobs(
-        id, group_name, argv, cwd, token, state, created, log, execution_claimed, unit_generation,
+        id, group_name, workflow_id, argv, cwd, token, state, created, log, execution_claimed, unit_generation,
         owner_session, wake_json, delivery_state, delivery_attempts, delivery_max_retries, chart_snapshot
-      ) VALUES(?,?,?,?,?,?,?,?,0,1,?,?,?,?,?,?)`).run(
+      ) VALUES(?,?,?,?,?,?,?,?,?,0,1,?,?,?,?,?,?)`).run(
         input.id,
         input.group,
+        input.workflowId ?? null,
         JSON.stringify(input.argv),
         input.cwd,
         randomUUID(),
