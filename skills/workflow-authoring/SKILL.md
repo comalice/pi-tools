@@ -78,7 +78,7 @@ type JsonSchema = Record<string, unknown>;
   - `maxRetries: number`
   - `finished: string | null`
 
-The controller injects `ownerSession` (wake fallback target when a wake has no explicit session). It never injects `cwd`: child-job and child-workflow paths must be absolute and supplied by the chart or launch input.
+At launch the engine injects `workflowId`, `group`, and the absolute workflow `cwd` into every chart's `WorkflowInput`, plus `ownerSession` as the wake fallback target when a wake has no explicit session. Child-job and child-workflow paths must still be absolute: derive them from the injected `cwd` or supply an absolute value; relative paths are rejected by the tooling.
 
 ## Effect environment
 

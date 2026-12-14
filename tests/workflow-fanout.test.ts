@@ -79,7 +79,13 @@ describe("fan-out chart", () => {
 
   it("cancels: stops pending children and reaches cancelled with delivery skipped", () => {
     let snap: Snapshot<any> = createSnapshot({ workflowId: "w3", group: "g", cwd: CWD, jobs }).snapshot;
-    snap = step(chart, snap, { type: "cancel" }).snapshot;
+    const cancelStep = step(chart, snap, { type: "cancel" });
+    // The cancelling entry emits a job.stop for every pending child.
+    assert.deepEqual(
+      cancelStep.effects.filter((e: any) => e.type === "job.stop").map((e: any) => e.jobId).sort(),
+      ["a", "b", "c"],
+    );
+    snap = cancelStep.snapshot;
     assert.equal(stateFromSnapshot(snap), "cancelling");
     for (const id of ["a", "b", "c"]) snap = step(chart, snap, terminal(id, "cancelled")).snapshot;
     assert.equal(stateFromSnapshot(snap), "cancelled");
@@ -101,8 +107,11 @@ describe("fan-out chart", () => {
     for (let i = 0; i < 5; i++) {
       snap = step(chart, snap, { type: "delivery.begin", now }).snapshot;
       assert.equal(snap.context.deliveryAttempts, i + 1);
-      snap = step(chart, snap, { type: "delivery.fail", error: "session busy", retryAt: null }).snapshot;
+      // Exercise the nextDeliveryAt assignment on the first retry, null after.
+      const retryAt = i === 0 ? "2024-01-01T00:00:00.000Z" : null;
+      snap = step(chart, snap, { type: "delivery.fail", error: "session busy", retryAt }).snapshot;
       assert.equal(deliveryFromSnapshot(snap), i < 4 ? "pending" : "dead_lettered");
+      if (i === 0) assert.equal(snap.context.nextDeliveryAt, retryAt);
     }
     assert.equal(snap.context.notified, true);
     assert.equal(snap.context.deliveryAttempts, 5);
@@ -117,6 +126,17 @@ describe("fan-out chart", () => {
     for (const id of ["a", "b", "c"]) snap = step(chart, snap, terminal(id)).snapshot;
     assert.equal(stateFromSnapshot(snap), "completed");
     assert.equal(deliveryFromSnapshot(snap), "skipped");
+  });
+
+  it("uses a per-job cwd over the workflow default", () => {
+    const launched = createSnapshot({
+      workflowId: "w7",
+      group: "g",
+      cwd: CWD,
+      jobs: [{ id: "a", argv: ["x"] }, { id: "b", argv: ["y"], cwd: "/tmp" }],
+    });
+    const cwds = Object.fromEntries(launched.effects.map((e: any) => [e.jobId, e.cwd]));
+    assert.deepEqual(cwds, { a: CWD, b: "/tmp" });
   });
 
   it("ignores cancel after a terminal state and survives a JSON round-trip", () => {
