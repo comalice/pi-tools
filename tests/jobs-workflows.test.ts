@@ -13,7 +13,7 @@ import {
   verifyPinnedCharts,
   workflowStatus,
 } from "../src/jobs/workflows.ts";
-import { listJobs, openDb, stopJob } from "../src/jobs/core.ts";
+import { listJobs, openDb } from "../src/jobs/core.ts";
 import { ensureWorkflowSchema } from "../src/jobs/workflows.ts";
 
 const KERNEL = fileURLToPath(new URL("../src/statechart/core.ts", import.meta.url));
@@ -307,7 +307,10 @@ test("an uninterpretable effect dead-letters the workflow", async () => {
   const id = randomUUID();
   await launchWorkflow({ id, group: "wf-bogus", cwd, chart }, { dir });
 
-  await sendWorkflowEvent(id, "poke", {}, { dir }).catch(() => {});
+  // sendWorkflowEvent resolves (the bogus effect is dead-lettered inside
+  // runEffects, not thrown); awaiting without a catch fails the test if a
+  // regression ever makes it reject.
+  await sendWorkflowEvent(id, "poke", {}, { dir });
   await until(() => workflowStatus(id, { dir }).state === "failed", "dead-letter after bogus effect", 5000);
   assert.match(workflowStatus(id, { dir }).error ?? "", /effect execution failed/);
 });
@@ -319,6 +322,7 @@ test("verifyPinnedCharts dead-letters a workflow whose chart source drifted", as
   const chartPath = writeChart(cwd, "cancel-cleans", cancelCleansChart(60));
   const id = randomUUID();
   await launchWorkflow({ id, group: "wf-drift", cwd, chart: chartPath, input: { jobId } }, { dir });
+  await until(() => listJobs("wf-drift", { dir }).some(j => j.id === jobId && j.state === "running"), "child job running", 10000);
 
   writeFileSync(chartPath, `${readFileSync(chartPath, "utf8")}\n// edited after launch\n`, { mode: 0o600 });
   const deadLettered = verifyPinnedCharts(dir);
@@ -327,6 +331,10 @@ test("verifyPinnedCharts dead-letters a workflow whose chart source drifted", as
   assert.equal(wf.state, "failed");
   assert.match(wf.error ?? "", /chart source changed since launch/);
 
-  // The orphaned sleep child must not outlive the test.
-  try { stopJob(jobId, { dir, allSessions: true }); } catch { /* already gone */ }
+  // Dead-lettering harvests the workflow's children: the sleep child must not
+  // be orphaned running. Harvest requests its stop (cancel_requested=1).
+  const db = openDb(dir);
+  const child = db.prepare("SELECT cancel_requested FROM jobs WHERE id=?").get(jobId) as { cancel_requested: number };
+  db.close();
+  assert.equal(child.cancel_requested, 1);
 });

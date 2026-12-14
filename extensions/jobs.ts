@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { runJobOperation, runJobOperationAsync } from "../src/jobs/bridge.ts";
@@ -265,8 +264,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "workflow_launch", label: "Launch Workflow",
-    description: "Launch a chart-driven workflow on the generic workflow engine. The chart is a TypeScript module (project .agents/workflows or user ~/.pi/agent/workflows tier, or an absolute path ending in .chart.ts) pinned by source hash for the workflow's lifetime. Supply a new UUID v4 as idempotency key; input must be JSON-serializable. For interactive sessions, call workflow_wait to wait for completion, or supply wake for background delivery.",
+    description: "Launch a chart-driven workflow on the generic workflow engine. The chart is a TypeScript module (project .agents/workflows or user ~/.pi/agent/workflows tier, or an absolute path ending in .chart.ts) pinned by source hash for the workflow's lifetime. Supply a new UUID v4 as an idempotency key and reuse it for retries; input must be JSON-serializable. For interactive sessions, call workflow_wait to wait for completion, or supply wake for background delivery.",
     parameters: Type.Object({
+      id: Type.String({ description: "Caller-generated lowercase UUID v4 idempotency key; reuse the same id for retries." }),
       group: Type.String({ description: "Project/group label (letters, digits, dot, underscore, hyphen)." }),
       chart: Type.String({ description: "Chart name resolved through the two-tier search, or an absolute path ending in .chart.ts." }),
       cwd: Type.Optional(Type.String({ description: "Absolute working directory; defaults to current session cwd." })),
@@ -282,7 +282,7 @@ export default function (pi: ExtensionAPI) {
       const ownerSession = ctx.sessionManager.getSessionId?.() || undefined;
       const wake = p.wake ? { ...p.wake, session: p.wake.session ?? ownerSession } : undefined;
       return result(runJobOperation("workflow_launch", {
-        id: randomUUID(),
+        id: p.id,
         group: p.group,
         chart: p.chart,
         cwd: p.cwd ?? ctx.sessionManager.getCwd(),

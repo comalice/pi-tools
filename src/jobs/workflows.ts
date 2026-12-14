@@ -261,6 +261,33 @@ export function deadLetterWorkflow(db: DatabaseSync, id: string, reason: string)
     WHERE id=? AND state NOT IN ('completed','failed','cancelled')`).run(reason, now, now, id);
 }
 
+/**
+ * Stop every non-terminal child job of a workflow and dead-letter its
+ * non-terminal child workflows (recursively). Called whenever a workflow is
+ * dead-lettered so a failed row cannot leave systemd units running.
+ */
+export function harvestActiveChildren(db: DatabaseSync, dir: string, workflowId: string): void {
+  const jobs = db.prepare(
+    "SELECT id FROM jobs WHERE workflow_id=? AND state IN ('launching','running')",
+  ).all(workflowId) as { id: string }[];
+  for (const j of jobs) {
+    try { stopJob(j.id, { dir, allSessions: true }); } catch { /* best effort; retried by the stuck-stop scan */ }
+  }
+  const children = db.prepare(
+    "SELECT id FROM workflows WHERE parent_workflow_id=? AND state NOT IN ('completed','failed','cancelled')",
+  ).all(workflowId) as { id: string }[];
+  for (const c of children) {
+    deadLetterWorkflow(db, c.id, `parent workflow ${workflowId} was dead-lettered`);
+    harvestActiveChildren(db, dir, c.id);
+  }
+}
+
+/** Dead-letter a workflow row and stop any child work it still owns. */
+export function deadLetterAndHarvest(db: DatabaseSync, dir: string, id: string, reason: string): void {
+  deadLetterWorkflow(db, id, reason);
+  harvestActiveChildren(db, dir, id);
+}
+
 export async function launchWorkflow(input: WorkflowLaunchInput, options: Options = {}): Promise<Workflow> {
   validateWorkflowLaunchInput(input);
   const dir = jobDir(options);
@@ -414,7 +441,7 @@ function deadLetterById(dir: string, id: string, reason: string): void {
   const db = openDb(dir);
   try {
     ensureWorkflowSchema(db);
-    deadLetterWorkflow(db, id, reason);
+    deadLetterAndHarvest(db, dir, id, reason);
   } finally {
     db.close();
   }
@@ -457,6 +484,9 @@ async function feedSyntheticJobTerminal(ctx: EffectContext, dir: string, jobId: 
   if (depth >= MAX_SPAWN_FEED_DEPTH) return;
   const db = openDb(dir);
   const pending: Array<{ effects: readonly unknown[] }> = [];
+  // If the chart cannot interpret the synthetic terminal, the row would stick
+  // forever (the same lost-spawn synthetic is re-fed every tick); dead-letter it.
+  let dlReason: string | null = null;
   try {
     ensureWorkflowSchema(db);
     const wf = db.prepare("SELECT * FROM workflows WHERE id=?").get(ctx.workflowId) as unknown as WorkflowRow | undefined;
@@ -475,13 +505,19 @@ async function feedSyntheticJobTerminal(ctx: EffectContext, dir: string, jobId: 
         finished: new Date().toISOString(),
         log: "",
       });
-      if (!evt) return;
+      if (!evt) {
+        dlReason = `chart does not model job.terminal; cannot recover lost job ${jobId}`;
+        return;
+      }
       const res = step(loaded.module.chart, snap, evt);
       if (res.changed) {
         persistWorkflow(db, ctx.workflowId, res.snapshot, loaded.module, new Date().toISOString());
         pending.push({ effects: res.effects });
+      } else {
+        dlReason = `chart ignored synthetic job.terminal for lost job ${jobId}`;
       }
     });
+    if (dlReason) deadLetterAndHarvest(db, dir, ctx.workflowId, dlReason);
   } finally {
     db.close();
   }
@@ -489,14 +525,29 @@ async function feedSyntheticJobTerminal(ctx: EffectContext, dir: string, jobId: 
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+function rowIsTerminal(dir: string, workflowId: string): boolean {
+  const db = openDb(dir);
+  try {
+    ensureWorkflowSchema(db);
+    const row = db.prepare("SELECT state FROM workflows WHERE id=?").get(workflowId) as { state: string } | undefined;
+    return row ? TERMINAL.has(row.state) : true;
+  } finally {
+    db.close();
+  }
+}
+
 async function runEffects(effects: readonly any[], dir: string, workflowId: string, depth: number): Promise<void> {
   const ctx = await effectContext(dir, workflowId);
   if (!ctx) return;
   for (const eff of effects) {
     if (!eff || typeof eff !== "object") continue;
     // A terminal row only honors cleanup effects: spawning more work after
-    // completion/failure/cancellation would resurrect it.
-    if (ctx.terminal && (eff.type === "job.launch" || eff.type === "workflow.spawn")) continue;
+    // completion/failure/cancellation would resurrect it. ctx.terminal is
+    // computed once at batch start, so re-read the row before a spawn: an
+    // earlier effect (or a nested feed) may have dead-lettered it mid-batch.
+    if (eff.type === "job.launch" || eff.type === "workflow.spawn") {
+      if (ctx.terminal || rowIsTerminal(dir, workflowId)) continue;
+    }
     try {
       await runOneEffect(eff, ctx, dir, workflowId, depth);
     } catch (e) {
@@ -635,7 +686,7 @@ export async function advanceWorkflows(dir: string): Promise<void> {
       } catch (e) {
         // Any load failure (hash drift, unreadable source, broken chart module)
         // dead-letters this row only; one bad chart must not stall the others.
-        deadLetterWorkflow(db, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        deadLetterAndHarvest(db, dir, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
         continue;
       }
 
@@ -668,18 +719,23 @@ export async function advanceWorkflows(dir: string): Promise<void> {
       // row means the job.launch effect was lost (e.g. controller crash between
       // commit and effect execution). Feed a synthetic failure so the chart's
       // own retry/terminal logic can recover instead of the row sticking forever.
-      const ctx = snapContext(JSON.parse(wf.snapshot_json) as Snapshot<unknown>);
-      const activeJobId = typeof ctx.activeJobId === "string" ? ctx.activeJobId : null;
-      if (activeJobId && !touched.has(wf.id)) {
-        const jobRow = db.prepare("SELECT id FROM jobs WHERE id=?").get(activeJobId);
-        if (!jobRow) {
-          await feedSyntheticJobTerminal(
-            { workflowId: wf.id, group: wf.group_name, ownerSession: wf.owner_session, cwd: wf.cwd, terminal: false },
-            dir,
-            activeJobId,
-            "active child job missing (never launched or lost)",
-            0,
-          );
+      // Re-read the row: feedJobTerminal/feedChildTerminal above may have
+      // persisted a new snapshot with a different activeJobId this tick.
+      const freshRow = db.prepare("SELECT state, snapshot_json FROM workflows WHERE id=?").get(wf.id) as { state: string; snapshot_json: string } | undefined;
+      if (freshRow && !TERMINAL.has(freshRow.state) && !touched.has(wf.id)) {
+        const ctx = snapContext(JSON.parse(freshRow.snapshot_json) as Snapshot<unknown>);
+        const activeJobId = typeof ctx.activeJobId === "string" ? ctx.activeJobId : null;
+        if (activeJobId) {
+          const jobRow = db.prepare("SELECT id FROM jobs WHERE id=?").get(activeJobId);
+          if (!jobRow) {
+            await feedSyntheticJobTerminal(
+              { workflowId: wf.id, group: wf.group_name, ownerSession: wf.owner_session, cwd: wf.cwd, terminal: false },
+              dir,
+              activeJobId,
+              "active child job missing (never launched or lost)",
+              0,
+            );
+          }
         }
       }
     }
@@ -709,7 +765,7 @@ export async function cancelWorkflow(id: string, options: Options = {}): Promise
       } catch (e) {
         // Pinned source drifted or vanished: dead-letter instead of cancelling
         // against a graph the pin does not describe.
-        deadLetterWorkflow(db, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        deadLetterAndHarvest(db, dir, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
         return workflowStatus(id, options);
       }
       transaction(db, () => {
@@ -780,7 +836,7 @@ export async function sendWorkflowEvent(id: string, type: string, payload: Recor
     try {
       loaded = await moduleForWorkflow(r);
     } catch (e) {
-      deadLetterWorkflow(db, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+      deadLetterAndHarvest(db, dir, id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
       throw e;
     }
     const contract = loaded.module.eventTypes.find((c) => c.type === type);
@@ -829,11 +885,11 @@ export function verifyPinnedCharts(dir: string): string[] {
       try {
         const { hash } = readChartSource(r.chart_path);
         if (r.chart_hash && hash !== r.chart_hash) {
-          deadLetterWorkflow(db, r.id, `chart source changed since launch: ${r.chart_path}`);
+          deadLetterAndHarvest(db, dir, r.id, `chart source changed since launch: ${r.chart_path}`);
           deadLettered.push(r.id);
         }
       } catch (e) {
-        deadLetterWorkflow(db, r.id, `chart source unreadable: ${e instanceof Error ? e.message : String(e)}`);
+        deadLetterAndHarvest(db, dir, r.id, `chart source unreadable: ${e instanceof Error ? e.message : String(e)}`);
         deadLettered.push(r.id);
       }
     }

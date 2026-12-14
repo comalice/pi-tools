@@ -22,7 +22,7 @@ import {
 } from "./chart.ts";
 import {
   advanceWorkflows,
-  deadLetterWorkflow,
+  deadLetterAndHarvest,
   ensureWorkflowSchema,
   moduleForWorkflow,
   persistWorkflow,
@@ -340,7 +340,7 @@ export class JobsController {
         try {
           loaded = await moduleForWorkflow(wf);
         } catch (e) {
-          deadLetterWorkflow(db, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+          deadLetterAndHarvest(db, this.dir, wf.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
           continue;
         }
         const snap = JSON.parse(wf.snapshot_json) as Snapshot<unknown>;
@@ -350,6 +350,9 @@ export class JobsController {
           error: "controller restarted during delivery",
           retryAt,
         });
+        // Only emit dead-letter notices if the recovery step actually persisted;
+        // a concurrently-updated or terminal row must not trigger a spurious notify.
+        let persisted = false;
         transaction(db, () => {
           // Re-read inside the transaction: skip if delivery moved on, the row
           // was concurrently updated, or it reached a terminal state.
@@ -357,15 +360,18 @@ export class JobsController {
           if (!fresh || fresh.delivery_state !== "delivering" || fresh.updated !== wf.updated) return;
           if (WORKFLOW_TERMINAL_STATES.includes(fresh.state as (typeof WORKFLOW_TERMINAL_STATES)[number])) return;
           persistWorkflow(db, wf.id, res.snapshot, loaded.module, new Date().toISOString());
+          persisted = true;
         });
-        for (const eff of res.effects) {
-          if (eff.type === "notify.dead_letter") {
-            notices.push({
-              jobId: eff.workflowId,
-              group: eff.group,
-              outcome: eff.state === "completed" ? "succeeded" : eff.state,
-              error: eff.error,
-            });
+        if (persisted) {
+          for (const eff of res.effects) {
+            if (eff.type === "notify.dead_letter") {
+              notices.push({
+                jobId: eff.workflowId,
+                group: eff.group,
+                outcome: eff.state === "completed" ? "succeeded" : eff.state,
+                error: eff.error,
+              });
+            }
           }
         }
       }
@@ -437,7 +443,7 @@ export class JobsController {
       try {
         loaded = await moduleForWorkflow(wf0);
       } catch (e) {
-        deadLetterWorkflow(dbStart, wf0.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
+        deadLetterAndHarvest(dbStart, this.dir, wf0.id, `chart load failed: ${e instanceof Error ? e.message : String(e)}`);
         return;
       }
       const module = loaded.module;
