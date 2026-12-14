@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import {
   advanceWorkflows,
   cancelWorkflow,
+  deadLetterAndHarvest,
   launchWorkflow,
   sendWorkflowEvent,
   verifyPinnedCharts,
@@ -234,6 +235,38 @@ test("reconciliation recovers a workflow whose child job row is missing", async 
     return ctx !== null && ctx.attempts === 1 && s.state === "running";
   }, "retry after lost job", 10000);
   await advanceUntil(dir, () => workflowStatus(id, { dir }).state === "completed", "completion after retry", 10000);
+});
+
+test("launchWorkflow stores and exposes parentWorkflowId", async () => {
+  const dir = tmp();
+  const cwd = tmp();
+  const chart = writeChart(cwd, "fail-once", failOnceChart());
+  const id = randomUUID();
+  const parentId = randomUUID();
+  await launchWorkflow({ id, group: "wf-parent", cwd, chart, parentWorkflowId: parentId }, { dir });
+  assert.equal(workflowStatus(id, { dir }).parentWorkflowId, parentId);
+});
+
+test("dead-lettering a parent harvests its spawned child workflow", async () => {
+  const dir = tmp();
+  const cwd = tmp();
+  const chart = writeChart(cwd, "fail-once", failOnceChart());
+  const parentId = randomUUID();
+  const childId = randomUUID();
+  await launchWorkflow({ id: parentId, group: "wf-harvest", cwd, chart }, { dir });
+  await launchWorkflow({ id: childId, group: "wf-harvest", cwd, chart, parentWorkflowId: parentId }, { dir });
+
+  const db = openDb(dir);
+  try {
+    deadLetterAndHarvest(db, dir, parentId, "parent dead-lettered for harvest test");
+  } finally {
+    db.close();
+  }
+
+  assert.equal(workflowStatus(parentId, { dir }).state, "failed");
+  // The child is non-terminal, so the harvest cascade dead-letters it too; any
+  // child-job stop is best-effort and contained, so the state assertion holds.
+  assert.equal(workflowStatus(childId, { dir }).state, "failed");
 });
 
 test("a broken chart dead-letters itself without stalling other workflows", async () => {

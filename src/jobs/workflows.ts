@@ -100,6 +100,9 @@ export interface WorkflowLaunchInput {
   /** Chart-specific input; must be JSON-serializable. The engine adds workflowId, group, cwd, ownerSession, wake. */
   input?: Record<string, unknown>;
   ownerSession?: string;
+  /** Set when this workflow was spawned by another workflow, so a dead-letter on
+   *  the parent can harvest the child. */
+  parentWorkflowId?: string;
   wake?: WakeInput;
 }
 
@@ -186,7 +189,7 @@ export function toWorkflow(r: WorkflowRow): Workflow {
 }
 
 function validateWorkflowLaunchInput(input: WorkflowLaunchInput): void {
-  const allowed = new Set(["id", "group", "cwd", "chart", "input", "ownerSession", "wake"]);
+  const allowed = new Set(["id", "group", "cwd", "chart", "input", "ownerSession", "parentWorkflowId", "wake"]);
   if (!input || typeof input !== "object" || Object.keys(input).some(k => !allowed.has(k))) {
     throw new Error("unsupported workflow input field");
   }
@@ -202,6 +205,7 @@ function validateWorkflowLaunchInput(input: WorkflowLaunchInput): void {
     throw new Error("input must be a JSON object");
   }
   if (input.ownerSession !== undefined) checkSession(input.ownerSession, "ownerSession");
+  if (input.parentWorkflowId !== undefined) checkId(input.parentWorkflowId);
   validateWake(input.wake);
 }
 
@@ -347,7 +351,7 @@ export async function launchWorkflow(input: WorkflowLaunchInput, options: Option
         loaded.chartHash,
         JSON.stringify(input.input ?? {}),
         input.cwd,
-        null,
+        input.parentWorkflowId ?? null,
         now,
         now,
         deliveryState,
@@ -496,6 +500,12 @@ async function feedSyntheticJobTerminal(ctx: EffectContext, dir: string, jobId: 
       const fresh = db.prepare("SELECT * FROM workflows WHERE id=?").get(ctx.workflowId) as unknown as WorkflowRow | undefined;
       if (!fresh || TERMINAL.has(fresh.state)) return;
       const snap = JSON.parse(fresh.snapshot_json) as Snapshot<unknown>;
+      // If the chart has moved activeJobId since this lost job was launched, the
+      // synthetic feed is stale; stepping it would be ignored and wrongly
+      // dead-letter a healthy workflow. Charts that do not track activeJobId
+      // (undefined) are unaffected.
+      const activeJobId = snapContext(snap).activeJobId;
+      if (activeJobId !== undefined && activeJobId !== jobId) return;
       const evt = loaded.module.eventForJobTerminal({
         jobId,
         status: "failed" as ExecutionOutcome,
@@ -600,6 +610,7 @@ async function runOneEffect(eff: any, ctx: EffectContext, dir: string, workflowI
           chart: chartPath,
           input: (eff.input ?? {}) as Record<string, unknown>,
           ownerSession: ctx.ownerSession ?? undefined,
+          parentWorkflowId: ctx.workflowId,
         }, { dir });
       } catch (e) {
         await feedSyntheticChildTerminal(ctx, dir, eff.childWorkflowId, `child workflow spawn failed: ${e instanceof Error ? e.message : String(e)}`, depth);
