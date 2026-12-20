@@ -82,5 +82,25 @@ See [the wiki](docs/wiki.md) for the curated wiki, dream-mode extraction, and
 librarian curation, and [scheduling](docs/scheduling.md) for the `schedule`
 extension's notifications and headless session wakes.
 
+The `smtp-email` extension adds a `send_email` tool for plain-text SMTP mail.
+It is registered inactive and is invisible to agents by default; the user must
+run `/email enable` in the current session first, and every send requires an
+interactive confirmation showing the full message preview. Credentials come from
+`.env` in the Pi working directory (`ctx.cwd`); keep `.env` out of version control:
+
+```sh
+SMTP_HOST=smtp.fastmail.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=me@albertlatham.com
+SMTP_PASS=app-password
+SMTP_FROM="Albert Latham <me@albertlatham.com>"
+```
+
+`SMTP_PORT` defaults to 465, `SMTP_SECURE` defaults to `true` on 465 and `false`
+(STARTTLS) otherwise, and `SMTP_FROM` defaults to `SMTP_USER`. Use
+`/email disable` to remove the tool from the active set again; it stays disabled
+in new sessions.
+
 See [language-server notes](docs/language-server-notes.md) for the deferred
 semantic-inspection direction.
