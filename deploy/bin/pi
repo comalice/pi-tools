@@ -1,0 +1,21 @@
+#!/bin/bash
+# Transparent pi launcher shim: if $1 matches an existing persona in
+# ~/.pi/agent/personas/<name>, dispatch through pi-persona; otherwise exec
+# the real /usr/bin/pi untouched. REPO is substituted by make install-bin.
+REAL_PI="${PI_REAL_BIN:-/usr/bin/pi}"
+PERSONA_ROOT="${PI_PERSONA_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/personas}"
+
+if [ $# -ge 1 ]; then
+  first="$1"
+  case "$first" in
+    -*|@*|install|remove|uninstall|update|list|config|auth|mcp|help|version)
+      ;;
+    *)
+      if [[ "$first" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] && { [ -f "$PERSONA_ROOT/$first/persona.md" ] || [ -f "$PERSONA_ROOT/$first/config.json" ]; }; then
+        exec /usr/bin/node --experimental-strip-types REPO/src/persona/cli.ts "$@"
+      fi
+      ;;
+  esac
+fi
+
+exec "$REAL_PI" "$@"

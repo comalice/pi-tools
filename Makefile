@@ -56,13 +56,16 @@ node_modules: package-lock.json
 	  echo "note: npm not found; run 'npm ci' after installing npm — pi extensions needing npm deps will not load."; \
 	fi
 
-install-bin: node_modules ## Install pi-memory/pi-wiki/pi-dream shims into ~/.local/bin and register the package with pi
+install-bin: node_modules ## Install pi-memory/pi-wiki/pi-dream/pi-persona shims and pi persona launcher into ~/.local/bin and register the package with pi
 	@mkdir -p $(HOME)/.local/bin
-	@for cmd in memory wiki dream; do \
+	@for cmd in memory wiki dream persona; do \
 	  sed 's|REPO|$(REPO)|g' deploy/bin/pi-$$cmd > $(HOME)/.local/bin/pi-$$cmd; \
 	  chmod +x $(HOME)/.local/bin/pi-$$cmd; \
 	  echo "installed $(HOME)/.local/bin/pi-$$cmd"; \
 	done
+	@sed 's|REPO|$(REPO)|g' deploy/bin/pi > $(HOME)/.local/bin/pi
+	@chmod +x $(HOME)/.local/bin/pi
+	@echo "installed $(HOME)/.local/bin/pi"
 	@if command -v pi >/dev/null 2>&1; then \
 	  if pi list 2>/dev/null | grep -qF "$(CURDIR)"; then \
 	    echo "pi package already registered for $(CURDIR)"; \
