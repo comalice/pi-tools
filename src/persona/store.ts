@@ -38,6 +38,7 @@ export interface PersonaConfig {
   description?: string;
   model?: string;
   thinking?: string;
+  recall?: boolean | Record<string, unknown>;
   createdAt: string;
 }
 
@@ -189,6 +190,7 @@ export function loadPersona(rawName: string, root?: string): LoadedPersona {
         description: parsed.description,
         model: parsed.model,
         thinking: parsed.thinking,
+        ...(parsed.recall !== undefined ? { recall: parsed.recall } : {}),
         createdAt: parsed.createdAt ?? "",
       };
     } catch (error) {
