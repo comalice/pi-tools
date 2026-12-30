@@ -31,7 +31,7 @@ import {
   type WorkflowRow,
 } from "./workflows.ts";
 import { type LoadedChart } from "./workflow-module.ts";
-import { tryDeliverLiveWake } from "./live.ts";
+import { isValidSessionId, tryDeliverLiveWake } from "./live.ts";
 
 export interface WakeDeliveryRequest {
   jobId: string;
@@ -72,9 +72,19 @@ function scheduleDir(): string {
   );
 }
 
+function personaFileSessionId(filename: string): string | undefined {
+  if (!filename.endsWith(".jsonl")) return undefined;
+  const stem = filename.slice(0, -".jsonl".length);
+  const timestamped = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_(.+)$/.exec(stem);
+  return timestamped ? timestamped[1] : stem;
+}
+
 function findUniquePersonaSessionFile(sessionId: string): string | undefined {
-  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const agentDir = path.resolve(
+    process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
+  );
   const personasDir = path.join(agentDir, "personas");
+  if (!existsSync(personasDir)) return undefined;
   const matches: string[] = [];
   try {
     for (const persona of readdirSync(personasDir, { withFileTypes: true })) {
@@ -82,22 +92,26 @@ function findUniquePersonaSessionFile(sessionId: string): string | undefined {
       const sessionsDir = path.join(personasDir, persona.name, "sessions");
       if (!existsSync(sessionsDir)) continue;
       for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
-        if (!entry.isFile()) continue;
-        if (entry.name === `${sessionId}.jsonl` || entry.name.endsWith(`_${sessionId}.jsonl`)) {
+        if (entry.isFile() && personaFileSessionId(entry.name) === sessionId) {
           matches.push(path.join(sessionsDir, entry.name));
         }
       }
     }
-  } catch {
-    return undefined;
+  } catch (error) {
+    throw new Error(`persona session discovery failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return matches.length === 1 ? matches[0] : undefined;
+  if (matches.length > 1) {
+    throw new Error(`ambiguous persona session ${sessionId}: ${matches.length} matches`);
+  }
+  return matches[0];
 }
 
 function wakeSessionTarget(sessionId: string): string {
   const sessionFile = process.env.PI_SESSION_FILE;
-  if (process.env.PI_SESSION_ID === sessionId && sessionFile && existsSync(sessionFile)) {
-    return sessionFile;
+  if (process.env.PI_SESSION_ID === sessionId && sessionFile) {
+    const resolved = path.resolve(sessionFile);
+    if (!existsSync(resolved)) throw new Error(`session file not found: ${resolved}`);
+    return resolved;
   }
   return findUniquePersonaSessionFile(sessionId) ?? sessionId;
 }
@@ -118,6 +132,9 @@ export async function defaultDeliverWake(
   req: WakeDeliveryRequest,
   jobsDirPath?: string,
 ): Promise<WakeDeliveryResult> {
+  if (!isValidSessionId(req.wake.session)) {
+    return { ok: false, error: `invalid session id: ${JSON.stringify(req.wake.session)}` };
+  }
   const liveRes = await tryDeliverLiveWake({
     dir: jobsDirPath,
     sessionId: req.wake.session,
@@ -142,7 +159,14 @@ export async function defaultDeliverWake(
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const lockFile = path.join(dir, `wake-${req.wake.session}.lock`);
     const piBin = process.env.PI_BIN || "/usr/bin/pi";
-    const piArgs = ["--session", wakeSessionTarget(req.wake.session)];
+    let sessionTarget: string;
+    try {
+      sessionTarget = wakeSessionTarget(req.wake.session);
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    const piArgs = ["--session", sessionTarget];
     if (req.wake.model) piArgs.push("--model", req.wake.model);
     piArgs.push("--print", buildWakePrompt(req));
 

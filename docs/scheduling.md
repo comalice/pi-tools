@@ -210,8 +210,12 @@ installed via `make install-systemd`).
   CLI stays in sync without forking the session tree (note: live delivery uses
   the active session's model and notes any requested `wake.model` in the wake
   header). If no live session is reachable (`ENOENT` / `ECONNREFUSED`), the
-  controller falls back to
-  `flock -n -E 75 <session-lock> timeout 30m pi --session <id> --print <prompt>`
+  controller resolves the target to an absolute session file when
+  `PI_SESSION_FILE` matches the requested ID or exactly one persona session
+  file matches. With no file match it uses the normal Pi ID lookup. Ambiguous
+  matches, discovery errors, missing environment-specified files, and malformed
+  IDs fail without spawning Pi. The fallback is
+  `flock -n -E 75 <session-lock> timeout 30m pi --session <id-or-absolute-file> --print <prompt>`
   sharing the schedule session lock. Busy sessions (`exit 75`) or transient
   failures transition back to `pending` with exponential backoff up to
   `maxRetries` (default 5). Exhausting retries transitions to `dead_lettered`

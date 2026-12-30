@@ -20,6 +20,69 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+async function captureHeadlessWake(options: {
+  dir: string;
+  schedDir: string;
+  sessionId: string;
+  agentDir?: string;
+  sessionFile?: string;
+  sessionIdEnv?: string;
+  controllerCwd?: string;
+  requestCwd?: string;
+}) {
+  const fakePiLog = path.join(options.dir, "fake-pi.log");
+  const fakePi = path.join(options.dir, "fake-pi.sh");
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\0' "$@" >> "${fakePiLog}"\nexit 0\n`, { mode: 0o755 });
+  const keys = [
+    "PI_BIN",
+    "PI_SCHEDULE_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_CODING_AGENT_SESSION_DIR",
+  ] as const;
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  const previousCwd = process.cwd();
+  process.env.PI_BIN = fakePi;
+  process.env.PI_SCHEDULE_DIR = options.schedDir;
+  if (options.agentDir) process.env.PI_CODING_AGENT_DIR = options.agentDir;
+  else delete process.env.PI_CODING_AGENT_DIR;
+  if (options.sessionIdEnv) process.env.PI_SESSION_ID = options.sessionIdEnv;
+  else delete process.env.PI_SESSION_ID;
+  if (options.sessionFile) process.env.PI_SESSION_FILE = options.sessionFile;
+  else delete process.env.PI_SESSION_FILE;
+  delete process.env.PI_CODING_AGENT_SESSION_DIR;
+  if (options.controllerCwd) process.chdir(options.controllerCwd);
+  try {
+    const result = await defaultDeliverWake({
+      jobId: randomUUID(),
+      group: "capture-test",
+      attempt: 1,
+      outcome: "succeeded",
+      wake: {
+        session: options.sessionId,
+        prompt: "Capture headless wake.",
+        cwd: options.requestCwd ?? options.dir,
+      },
+      log: "",
+      exitCode: 0,
+      signal: null,
+      error: null,
+    }, options.dir);
+    const args = existsSync(fakePiLog)
+      ? readFileSync(fakePiLog).toString().split("\0").filter(Boolean)
+      : [];
+    return { result, args };
+  } finally {
+    process.chdir(previousCwd);
+    for (const key of keys) {
+      const value = previous.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 test("waitForJobs waits for multiple jobs, emits progress, and stops once all are terminal", async () => {
   const states: Record<string, string[]> = {
     j1: ["launching", "running", "succeeded"],
@@ -330,7 +393,7 @@ test("defaultDeliverWake uses matching PI_SESSION_FILE for headless persona sess
   writeFileSync(sessionFile, "");
   writeFileSync(
     fakePi,
-    `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`,
+    `#!/bin/sh\nprintf '%s\\0' "$@" >> "${fakePiLog}"\nexit 0\n`,
     { mode: 0o755 },
   );
 
@@ -359,11 +422,9 @@ test("defaultDeliverWake uses matching PI_SESSION_FILE for headless persona sess
     };
     const result = await defaultDeliverWake(req, dir);
     assert.deepEqual(result, { ok: true });
-    const argsLogged = readFileSync(fakePiLog, "utf8");
-    assert.ok(
-      argsLogged.includes(`--session ${sessionFile} `),
-      `expected direct persona session path, got: ${argsLogged}`,
-    );
+    const args = readFileSync(fakePiLog).toString().split("\0").filter(Boolean);
+    assert.equal(args[0], "--session");
+    assert.equal(args[1], sessionFile);
   } finally {
     if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
     if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
@@ -375,7 +436,7 @@ test("defaultDeliverWake uses matching PI_SESSION_FILE for headless persona sess
   }
 });
 
-test("defaultDeliverWake discovers a unique persona session without manager environment", async () => {
+test("defaultDeliverWake discovers a unique persona session without session-specific environment", async () => {
   const dir = makeTempDir("pi-persona-discover-");
   const schedDir = makeTempDir("pi-persona-discover-sched-");
   const agentDir = path.join(dir, "agent");
@@ -393,7 +454,7 @@ test("defaultDeliverWake discovers a unique persona session without manager envi
   writeFileSync(sessionFile, "");
   writeFileSync(
     fakePi,
-    `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`,
+    `#!/bin/sh\nprintf '%s\\0' "$@" >> "${fakePiLog}"\nexit 0\n`,
     { mode: 0o755 },
   );
 
@@ -424,11 +485,9 @@ test("defaultDeliverWake discovers a unique persona session without manager envi
     };
     const result = await defaultDeliverWake(req, dir);
     assert.deepEqual(result, { ok: true });
-    const argsLogged = readFileSync(fakePiLog, "utf8");
-    assert.ok(
-      argsLogged.includes(`--session ${sessionFile} `),
-      `expected discovered persona session path, got: ${argsLogged}`,
-    );
+    const args = readFileSync(fakePiLog).toString().split("\0").filter(Boolean);
+    assert.equal(args[0], "--session");
+    assert.equal(args[1], sessionFile);
   } finally {
     if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
     if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
@@ -453,7 +512,7 @@ test("defaultDeliverWake does not guess when persona session matches are ambiguo
     mkdirSync(path.dirname(sessionFile), { recursive: true });
     writeFileSync(sessionFile, "");
   }
-  writeFileSync(fakePi, `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\0' "$@" >> "${fakePiLog}"\nexit 0\n`, { mode: 0o755 });
 
   const prevPiBin = process.env.PI_BIN;
   const prevSchedDir = process.env.PI_SCHEDULE_DIR;
@@ -479,11 +538,9 @@ test("defaultDeliverWake does not guess when persona session matches are ambiguo
       error: null,
     };
     const result = await defaultDeliverWake(req, dir);
-    assert.deepEqual(result, { ok: true });
-    const argsLogged = readFileSync(fakePiLog, "utf8");
-    assert.ok(argsLogged.includes(`--session ${sessionId} `), argsLogged);
-    assert.equal(argsLogged.includes("rowan"), false, argsLogged);
-    assert.equal(argsLogged.includes("calder"), false, argsLogged);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /ambiguous/i);
+    assert.equal(existsSync(fakePiLog), false, "ambiguous wakes must not spawn Pi");
   } finally {
     if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
     if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
@@ -493,6 +550,73 @@ test("defaultDeliverWake does not guess when persona session matches are ambiguo
     rmSync(dir, { recursive: true, force: true });
     rmSync(schedDir, { recursive: true, force: true });
   }
+});
+
+test("defaultDeliverWake does not suffix-match a different session ID", async () => {
+  const dir = makeTempDir("pi-persona-decoy-");
+  const schedDir = makeTempDir("pi-persona-decoy-sched-");
+  const agentDir = path.join(dir, "agent");
+  const decoy = path.join(
+    agentDir,
+    "personas",
+    "rowan",
+    "sessions",
+    "2026-12-30T21-00-00-000Z_foo_bar.jsonl",
+  );
+  mkdirSync(path.dirname(decoy), { recursive: true });
+  writeFileSync(decoy, "");
+  const { result, args } = await captureHeadlessWake({
+    dir,
+    schedDir,
+    agentDir,
+    sessionId: "bar",
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(args[0], "--session");
+  assert.equal(args[1], "bar");
+  assert.equal(args.includes(decoy), false);
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(schedDir, { recursive: true, force: true });
+});
+
+test("defaultDeliverWake rejects invalid session IDs before headless spawn", async () => {
+  const dir = makeTempDir("pi-invalid-session-");
+  const schedDir = makeTempDir("pi-invalid-session-sched-");
+  const { result, args } = await captureHeadlessWake({
+    dir,
+    schedDir,
+    sessionId: "../escape",
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /invalid session/i);
+  assert.deepEqual(args, [], "invalid IDs must not spawn Pi");
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(schedDir, { recursive: true, force: true });
+});
+
+test("defaultDeliverWake resolves relative session files against the controller cwd", async () => {
+  const dir = makeTempDir("pi-relative-session-");
+  const schedDir = makeTempDir("pi-relative-session-sched-");
+  const controllerCwd = path.join(dir, "controller");
+  const requestCwd = path.join(dir, "request");
+  mkdirSync(controllerCwd, { recursive: true });
+  mkdirSync(requestCwd, { recursive: true });
+  const sessionId = randomUUID();
+  writeFileSync(path.join(controllerCwd, "persona.jsonl"), "");
+  const { result, args } = await captureHeadlessWake({
+    dir,
+    schedDir,
+    sessionId,
+    sessionIdEnv: sessionId,
+    sessionFile: "persona.jsonl",
+    controllerCwd,
+    requestCwd,
+  });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(args[0], "--session");
+  assert.equal(args[1], path.join(controllerCwd, "persona.jsonl"));
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(schedDir, { recursive: true, force: true });
 });
 
 test("JobsController delivers completion wake live when interactive session server is running", async () => {
