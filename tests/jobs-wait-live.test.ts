@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -315,6 +315,181 @@ test("defaultDeliverWake delivers to live interactive session without spawning h
   } finally {
     if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
     if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(schedDir, { recursive: true, force: true });
+  }
+});
+
+test("defaultDeliverWake uses matching PI_SESSION_FILE for headless persona sessions", async () => {
+  const dir = makeTempDir("pi-persona-deliver-");
+  const schedDir = makeTempDir("pi-persona-sched-");
+  const fakePiLog = path.join(dir, "fake-pi.log");
+  const fakePi = path.join(dir, "fake-pi.sh");
+  const sessionId = randomUUID();
+  const sessionFile = path.join(dir, "persona-session.jsonl");
+  writeFileSync(sessionFile, "");
+  writeFileSync(
+    fakePi,
+    `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`,
+    { mode: 0o755 },
+  );
+
+  const prevPiBin = process.env.PI_BIN;
+  const prevSchedDir = process.env.PI_SCHEDULE_DIR;
+  const prevSessionId = process.env.PI_SESSION_ID;
+  const prevSessionFile = process.env.PI_SESSION_FILE;
+  const prevSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  process.env.PI_BIN = fakePi;
+  process.env.PI_SCHEDULE_DIR = schedDir;
+  process.env.PI_SESSION_ID = sessionId;
+  process.env.PI_SESSION_FILE = sessionFile;
+  delete process.env.PI_CODING_AGENT_SESSION_DIR;
+
+  try {
+    const req: WakeDeliveryRequest = {
+      jobId: randomUUID(),
+      group: "persona-test",
+      attempt: 1,
+      outcome: "succeeded",
+      wake: { session: sessionId, prompt: "Inspect persona wake.", cwd: dir },
+      log: path.join(dir, "job.log"),
+      exitCode: 0,
+      signal: null,
+      error: null,
+    };
+    const result = await defaultDeliverWake(req, dir);
+    assert.deepEqual(result, { ok: true });
+    const argsLogged = readFileSync(fakePiLog, "utf8");
+    assert.ok(
+      argsLogged.includes(`--session ${sessionFile} `),
+      `expected direct persona session path, got: ${argsLogged}`,
+    );
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
+    if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
+    if (prevSessionId === undefined) delete process.env.PI_SESSION_ID; else process.env.PI_SESSION_ID = prevSessionId;
+    if (prevSessionFile === undefined) delete process.env.PI_SESSION_FILE; else process.env.PI_SESSION_FILE = prevSessionFile;
+    if (prevSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR; else process.env.PI_CODING_AGENT_SESSION_DIR = prevSessionDir;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(schedDir, { recursive: true, force: true });
+  }
+});
+
+test("defaultDeliverWake discovers a unique persona session without manager environment", async () => {
+  const dir = makeTempDir("pi-persona-discover-");
+  const schedDir = makeTempDir("pi-persona-discover-sched-");
+  const agentDir = path.join(dir, "agent");
+  const fakePiLog = path.join(dir, "fake-pi.log");
+  const fakePi = path.join(dir, "fake-pi.sh");
+  const sessionId = randomUUID();
+  const sessionFile = path.join(
+    agentDir,
+    "personas",
+    "rowan",
+    "sessions",
+    `2026-12-30T21-00-00-000Z_${sessionId}.jsonl`,
+  );
+  mkdirSync(path.dirname(sessionFile), { recursive: true });
+  writeFileSync(sessionFile, "");
+  writeFileSync(
+    fakePi,
+    `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`,
+    { mode: 0o755 },
+  );
+
+  const prevPiBin = process.env.PI_BIN;
+  const prevSchedDir = process.env.PI_SCHEDULE_DIR;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevSessionId = process.env.PI_SESSION_ID;
+  const prevSessionFile = process.env.PI_SESSION_FILE;
+  const prevSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  process.env.PI_BIN = fakePi;
+  process.env.PI_SCHEDULE_DIR = schedDir;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_FILE;
+  delete process.env.PI_CODING_AGENT_SESSION_DIR;
+
+  try {
+    const req: WakeDeliveryRequest = {
+      jobId: randomUUID(),
+      group: "persona-discovery-test",
+      attempt: 1,
+      outcome: "succeeded",
+      wake: { session: sessionId, prompt: "Inspect discovered persona wake.", cwd: dir },
+      log: path.join(dir, "job.log"),
+      exitCode: 0,
+      signal: null,
+      error: null,
+    };
+    const result = await defaultDeliverWake(req, dir);
+    assert.deepEqual(result, { ok: true });
+    const argsLogged = readFileSync(fakePiLog, "utf8");
+    assert.ok(
+      argsLogged.includes(`--session ${sessionFile} `),
+      `expected discovered persona session path, got: ${argsLogged}`,
+    );
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
+    if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevSessionId === undefined) delete process.env.PI_SESSION_ID; else process.env.PI_SESSION_ID = prevSessionId;
+    if (prevSessionFile === undefined) delete process.env.PI_SESSION_FILE; else process.env.PI_SESSION_FILE = prevSessionFile;
+    if (prevSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR; else process.env.PI_CODING_AGENT_SESSION_DIR = prevSessionDir;
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(schedDir, { recursive: true, force: true });
+  }
+});
+
+test("defaultDeliverWake does not guess when persona session matches are ambiguous", async () => {
+  const dir = makeTempDir("pi-persona-ambiguous-");
+  const schedDir = makeTempDir("pi-persona-ambiguous-sched-");
+  const agentDir = path.join(dir, "agent");
+  const fakePiLog = path.join(dir, "fake-pi.log");
+  const fakePi = path.join(dir, "fake-pi.sh");
+  const sessionId = randomUUID();
+  for (const persona of ["rowan", "calder"]) {
+    const sessionFile = path.join(agentDir, "personas", persona, "sessions", `${sessionId}.jsonl`);
+    mkdirSync(path.dirname(sessionFile), { recursive: true });
+    writeFileSync(sessionFile, "");
+  }
+  writeFileSync(fakePi, `#!/bin/sh\necho "$@" >> "${fakePiLog}"\nexit 0\n`, { mode: 0o755 });
+
+  const prevPiBin = process.env.PI_BIN;
+  const prevSchedDir = process.env.PI_SCHEDULE_DIR;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevSessionId = process.env.PI_SESSION_ID;
+  const prevSessionFile = process.env.PI_SESSION_FILE;
+  process.env.PI_BIN = fakePi;
+  process.env.PI_SCHEDULE_DIR = schedDir;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  delete process.env.PI_SESSION_ID;
+  delete process.env.PI_SESSION_FILE;
+
+  try {
+    const req: WakeDeliveryRequest = {
+      jobId: randomUUID(),
+      group: "persona-ambiguity-test",
+      attempt: 1,
+      outcome: "succeeded",
+      wake: { session: sessionId, prompt: "Inspect ambiguous wake.", cwd: dir },
+      log: path.join(dir, "job.log"),
+      exitCode: 0,
+      signal: null,
+      error: null,
+    };
+    const result = await defaultDeliverWake(req, dir);
+    assert.deepEqual(result, { ok: true });
+    const argsLogged = readFileSync(fakePiLog, "utf8");
+    assert.ok(argsLogged.includes(`--session ${sessionId} `), argsLogged);
+    assert.equal(argsLogged.includes("rowan"), false, argsLogged);
+    assert.equal(argsLogged.includes("calder"), false, argsLogged);
+  } finally {
+    if (prevPiBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = prevPiBin;
+    if (prevSchedDir === undefined) delete process.env.PI_SCHEDULE_DIR; else process.env.PI_SCHEDULE_DIR = prevSchedDir;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevSessionId === undefined) delete process.env.PI_SESSION_ID; else process.env.PI_SESSION_ID = prevSessionId;
+    if (prevSessionFile === undefined) delete process.env.PI_SESSION_FILE; else process.env.PI_SESSION_FILE = prevSessionFile;
     rmSync(dir, { recursive: true, force: true });
     rmSync(schedDir, { recursive: true, force: true });
   }

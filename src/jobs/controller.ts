@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -72,6 +72,36 @@ function scheduleDir(): string {
   );
 }
 
+function findUniquePersonaSessionFile(sessionId: string): string | undefined {
+  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+  const personasDir = path.join(agentDir, "personas");
+  const matches: string[] = [];
+  try {
+    for (const persona of readdirSync(personasDir, { withFileTypes: true })) {
+      if (!persona.isDirectory()) continue;
+      const sessionsDir = path.join(personasDir, persona.name, "sessions");
+      if (!existsSync(sessionsDir)) continue;
+      for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name === `${sessionId}.jsonl` || entry.name.endsWith(`_${sessionId}.jsonl`)) {
+          matches.push(path.join(sessionsDir, entry.name));
+        }
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function wakeSessionTarget(sessionId: string): string {
+  const sessionFile = process.env.PI_SESSION_FILE;
+  if (process.env.PI_SESSION_ID === sessionId && sessionFile && existsSync(sessionFile)) {
+    return sessionFile;
+  }
+  return findUniquePersonaSessionFile(sessionId) ?? sessionId;
+}
+
 export function buildWakePrompt(req: WakeDeliveryRequest, opts?: { live?: boolean }): string {
   const details = [
     `[Managed job ${req.jobId} (${req.group}) finished: ${req.outcome}]`,
@@ -112,7 +142,7 @@ export async function defaultDeliverWake(
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const lockFile = path.join(dir, `wake-${req.wake.session}.lock`);
     const piBin = process.env.PI_BIN || "/usr/bin/pi";
-    const piArgs = ["--session", req.wake.session];
+    const piArgs = ["--session", wakeSessionTarget(req.wake.session)];
     if (req.wake.model) piArgs.push("--model", req.wake.model);
     piArgs.push("--print", buildWakePrompt(req));
 
